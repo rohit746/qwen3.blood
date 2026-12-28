@@ -1,0 +1,16 @@
+/// `engine`: a Metal inference engine for Qwen3 models on Apple Silicon.
+Package {
+    name: "engine"
+    entry: "engine.main"
+    ffi: Ffi {
+        symbols: [
+            "MTLCreateSystemDefaultDevice",
+            "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop",
+            "NSString",
+            "*",
+        ]
+        macos: Link { frameworks: ["Foundation", "Metal", "Accelerate"] }
+    }
+    deps: []
+}

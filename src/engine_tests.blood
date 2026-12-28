@@ -1,0 +1,78 @@
+/// Tests for the packed format and the CPU's reading of it.
+namespace engine
+
+/// bfloat16 bits of `x`.
+priv fn bf(x: f32) -> u32 { x.to_bits() >> 16u32 }
+
+test "a group's bias and scale survive packing bit for bit" {
+    // bias = edge, scale = round(edge / -k), as the quantizer computes them.
+    let tried: u64 = 0
+    for k in 1u32..16u32 {
+        for mantissa in 0u32..128u32 {
+            for sign in 0u32..2u32 {
+                let bias = (sign << 15u32) | (120u32 << 7u32) | mantissa
+                let b = std.f32.from_bits(bias << 16u32)
+                let scale = bf16_bits(b * (-1.0f32 / k.to_f32()))
+                if pack_group(scale, bias, 115) is .Some(word) {
+                    let back = group_bias(word, 115)
+                    assert bf(back) == bias
+                    assert bf(group_scale(word, back)) == scale
+                    tried += 1
+                }
+            }
+        }
+    }
+    assert tried == 15 * 128 * 2
+}
+
+test "a group that cannot be rebuilt is refused, not rounded" {
+    assert pack_group(bf(0.013f32), bf(-0.1f32), 115) is .None
+    assert pack_group(0, bf(-0.1f32), 115) is .None
+    assert pack_group(bf(0.0125f32), bf(-0.1f32), 200) is .None
+}
+
+test "unpacked rows match scale * code + bias" {
+    // One row block of one tile: code = (row + column) % 16, a different group word per row.
+    let tile = std.bytes.Bytes.zeroed(TILE)
+    for lane in 0..32u64 {
+        for row in 0..8u64 {
+            let word: u32 = 0
+            for j in 0..8u64 { word |= ((row + lane * 8 + j) % 16).to_u32() << (4 * j).to_u32() }
+            tile.put_u32_le((lane * 8 + row) * 4, word)
+        }
+    }
+    for g in 0..4u64 {
+        for row in 0..8u64 {
+            let bias = bf(-0.5f32 - row.to_f32() * 0.0625f32)
+            let scale = bf16_bits(std.f32.from_bits(bias << 16u32) * (-1.0f32 / 8.0f32))
+            let .Some(word) = pack_group(scale, bias, 120) else { fail BadModel { why: "test group" } }
+            tile.put_u16_le(1024 + (g * 8 + row) * 2, word.to_u16())
+        }
+    }
+    let out: Vec<f32> = Vec.filled(2048, 0.0f32)
+    unpack_rows(tile, Mat { offset: 0, blocks: 1, tiles: 1, base: 120 }, 0, 1, mut out.view_of_mut())
+    for row in 0..8u64 {
+        let bias = std.f32.from_bits(bf(-0.5f32 - row.to_f32() * 0.0625f32) << 16u32)
+        let scale = std.f32.from_bits(bf16_bits(bias / -8.0f32) << 16u32)
+        for col in 0..256u64 {
+            let want = scale * ((row + col) % 16).to_f32() + bias
+            assert (out[row * 256 + col] - want).abs() < 0.000001f32
+        }
+    }
+}
+
+test "the file layout is page-aligned and survives its header" {
+    let c = Config { hidden: 2048, layers: 28, heads: 16, kv_heads: 8, head_dim: 128, ffn: 6144, vocab: 151936, theta: 1000000.0, eps: 0.000001 }
+    let ms = c.matrices()
+    assert ms.len() == 1 + 4 * 28
+    let end: u64 = HEADER
+    for m in ms {
+        assert m.offset % 16384 == 0 && m.offset >= end
+        end = m.offset + m.bytes()
+    }
+    assert c.norms_offset() >= end
+    let bases: Vec<u64> = [100 + i for i in 0..ms.len()]
+    let (back, mats) = decode_header(encode_header(c, bases))?
+    assert back == c
+    assert mats[5].base == 105
+}

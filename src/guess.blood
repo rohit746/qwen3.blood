@@ -1,0 +1,104 @@
+/// Guesses the next tokens from earlier text: when the last few tokens have occurred before, what
+/// followed them then is likely to follow again. The model checks every guess, so guessing changes
+/// the speed and never the output.
+namespace engine
+
+/// Longest run of tokens looked up in the index.
+const LONGEST: u64 = 4
+/// Match lengths told apart when judging how reliable a guess is.
+const GRADES: u64 = 16
+/// Time of a decode pass over each of `WIDTHS`, relative to the first.
+const PASS_COST: [f64; 4] = [1.0, 1.15, 1.95, 3.6]
+
+pub struct Guesser {
+    history: Vec<u32>
+    /// Hash of a run of tokens to the position just after its latest occurrence.
+    index: Map<u64, u64>
+    /// Where the matching earlier text continues, and how many tokens have matched; 0 for no match.
+    at: u64
+    matched: u64
+    /// How often the token after a match of each length was the right one, learned as text goes by.
+    rates: [f64; 16]
+}
+
+pub fn Guesser.new() -> Guesser {
+    Guesser { history: [], index: Map.new(), at: 0, matched: 0, rates: [0.0, 0.1, 0.25, 0.4, 0.6, 0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8] }
+}
+
+priv fn grade(matched: u64) -> u64 { std.num.min(matched, GRADES - 1) }
+
+/// Hash of the last `n` tokens, with `n` mixed in.
+priv fn Guesser.tail(g: Guesser, n: u64) -> u64 {
+    let h: u64 = n
+    for i in g.history.len() - n..g.history.len() {
+        h = (h ^ g.history[i].to_u64()).wrapping_mul(0x9E3779B97F4A7C15)
+        h ^= h >> 32
+    }
+    h
+}
+
+/// Takes the next token of the text into account.
+pub fn Guesser.push(mut g: Guesser, token: u32) {
+    let hit = g.matched > 0 && g.history[g.at] == token
+    if g.matched > 0 {
+        let k = grade(g.matched)
+        g.rates[k] += ((if hit { 1.0 } else { 0.0 }) - g.rates[k]) / 16.0
+    }
+    g.history.push(token)
+    if hit {
+        g.at += 1
+        g.matched += 1
+    } else { g.matched = 0 }
+    let n = std.num.min(LONGEST, g.history.len())
+    while n > 0 {
+        let key = g.tail(n)
+        if n > g.matched && g.index.lookup(key) is .Some(at) {
+            g.at = at
+            g.matched = n
+        }
+        g.index.insert(key, g.history.len())
+        n -= 1
+    }
+}
+
+/// The number of tokens worth putting through the next pass, as an index into `WIDTHS`, and how much
+/// faster than one at a time that is expected to be. `room` limits the tokens.
+pub fn Guesser.plan(g: Guesser, room: u64) -> (u64, f64) {
+    if g.matched == 0 { return (0, 1.0) }
+    let best: (u64, f64) = (0, 1.0)
+    let expected: f64 = 0.0
+    let sure: f64 = 1.0
+    let w: u64 = 0
+    for i in 0..WIDTHS[3] {
+        // Token i of the pass counts if every guess before it was right.
+        expected += sure
+        sure *= g.rates[grade(g.matched + i)]
+        if i + 1 == WIDTHS[w] {
+            let gain = expected / PASS_COST[w]
+            if gain > best.1 && i + 1 <= room && g.at + i <= g.history.len() { best = (w, gain) }
+            w += 1
+        }
+    }
+    best
+}
+
+/// Guess `i` for the coming tokens.
+pub fn Guesser.guess(g: Guesser, i: u64) -> u32 { g.history[g.at + i] }
+
+test "repeated text is guessed and novel text is not" {
+    let g = Guesser.new()
+    for t in [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4] { g.push(t) }
+    assert g.matched >= 4
+    assert g.guess(0) == 5 && g.guess(1) == 6
+    g.push(99)
+    assert g.matched == 0
+    assert g.plan(100).0 == 0
+}
+
+test "a reliable loop earns the widest pass" {
+    let g = Guesser.new()
+    for i in 0..400u32 { g.push(i % 40) }
+    let (w, gain) = g.plan(100)
+    assert WIDTHS[w] >= 4 && gain > 1.5
+    assert g.plan(1).0 == 0
+}

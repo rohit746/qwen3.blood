@@ -1,0 +1,122 @@
+/// The model's shape and the packed weight file: 4-bit codes laid out in the order the GPU reads
+/// them, with each group's scale and bias in 16 bits instead of 32, bit for bit reversible.
+///
+/// A matrix is a run of row blocks (8 rows). A row block is a run of tiles (256 columns). A tile is
+/// 1024 bytes of codes, one `u32` of eight codes per (column octet, row), then 64 bytes of group
+/// words, one `u16` per (64-column group, row): `sign:1 exponent:4 mantissa:7 offset:4`. The bias is
+/// `sign, base + exponent, mantissa` as a bfloat16 and the scale is `bias / -offset`, rounded to
+/// bfloat16, which is how the quantizer made it.
+namespace engine
+
+const MAGIC: u64 = 0x31444c4244454c42
+const VERSION: u64 = 1
+const HEADER: u64 = 16384
+const TILE: u64 = 1088
+const TILE_COLS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub hidden: u64
+    pub layers: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub ffn: u64
+    pub vocab: u64
+    pub theta: f64
+    pub eps: f64
+}
+
+/// One packed matrix: where it starts in the file, its shape, and its exponent base.
+@derive(Copy)
+pub struct Mat {
+    pub offset: u64
+    pub blocks: u64
+    pub tiles: u64
+    pub base: u64
+}
+
+/// A model file this engine cannot use, and why.
+@derive(Show)
+pub struct BadModel { pub why: str }
+
+pub fn Mat.bytes(m: Mat) -> u64 { m.blocks * m.tiles * TILE }
+pub fn Mat.rows(m: Mat) -> u64 { m.blocks * 8 }
+pub fn Mat.cols(m: Mat) -> u64 { m.tiles * TILE_COLS }
+
+priv fn page_up(n: u64) -> u64 { (n + 16383) / 16384 * 16384 }
+
+/// Rows of the fused Q, K, V matrix.
+pub fn Config.qkv_rows(c: Config) -> u64 { (c.heads + 2 * c.kv_heads) * c.head_dim }
+
+/// Floats in the norms section: per layer input, post-attention, q and k; then the final norm.
+pub fn Config.norm_floats(c: Config) -> u64 { c.layers * (2 * c.hidden + 2 * c.head_dim) + c.hidden }
+
+/// Every matrix in file order: the embedding, then per layer QKV, O, gate+up, down.
+pub fn Config.matrices(c: Config) -> Vec<Mat> {
+    let out: Vec<Mat> = []
+    let at: u64 = HEADER
+    let put = [Mat { offset: 0, blocks: c.vocab / 8, tiles: c.hidden / 256, base: 0 }]
+    out.push(Mat { offset: at, ..put[0] })
+    at += page_up(put[0].bytes())
+    for _ in 0..c.layers {
+        let shapes = [
+            (c.qkv_rows(), c.hidden),
+            (c.hidden, c.heads * c.head_dim),
+            (2 * c.ffn, c.hidden),
+            (c.hidden, c.ffn),
+        ]
+        for s in shapes {
+            let m = Mat { offset: at, blocks: s.0 / 8, tiles: s.1 / 256, base: 0 }
+            at += page_up(m.bytes())
+            out.push(m)
+        }
+    }
+    out
+}
+
+pub fn Config.norms_offset(c: Config) -> u64 {
+    let ms = c.matrices()
+    let last = ms[ms.len() - 1]
+    last.offset + page_up(last.bytes())
+}
+
+pub fn Config.file_bytes(c: Config) -> u64 { page_up(c.norms_offset() + c.norm_floats() * 4) }
+
+/// Refuses shapes the kernels are not written for.
+pub fn Config.validate(c: Config) fails { BadModel } {
+    if c.hidden % 256 != 0 || c.ffn % 256 != 0 || (c.heads * c.head_dim) % 256 != 0 { fail BadModel { why: "matrix widths must be multiples of 256" } }
+    if c.head_dim != 128 { fail BadModel { why: "head size must be 128" } }
+    if c.vocab % 8 != 0 || c.heads != 2 * c.kv_heads { fail BadModel { why: "needs two query heads per key head and a vocabulary divisible by 8" } }
+    if c.hidden != c.heads * c.head_dim { fail BadModel { why: "hidden size must equal heads times head size" } }
+}
+
+/// The header page: magic, version, shape, then one exponent base per matrix.
+pub fn encode_header(c: Config, bases: [u64]) -> Vec<u8> {
+    let w = std.bytes.Bytes.with_capacity(HEADER)
+    for v in [MAGIC, VERSION, c.hidden, c.layers, c.heads, c.kv_heads, c.head_dim, c.ffn, c.vocab, c.theta.to_bits(), c.eps.to_bits()] { w.push_u64_le(v) }
+    for b in bases { w.push_u64_le(b) }
+    w.resize(HEADER, 0)
+    w.into_vec()
+}
+
+/// Reads a header page back into the shape and the matrix table.
+pub fn decode_header(h: [u8]) -> (Config, Vec<Mat>) fails { BadModel } {
+    if h.len() < HEADER || std.bytes.load_u64_le(h, 0) != MAGIC || std.bytes.load_u64_le(h, 8) != VERSION { fail BadModel { why: "not a packed model; run `pack` first" } }
+    let c = Config {
+        hidden: std.bytes.load_u64_le(h, 16),
+        layers: std.bytes.load_u64_le(h, 24),
+        heads: std.bytes.load_u64_le(h, 32),
+        kv_heads: std.bytes.load_u64_le(h, 40),
+        head_dim: std.bytes.load_u64_le(h, 48),
+        ffn: std.bytes.load_u64_le(h, 56),
+        vocab: std.bytes.load_u64_le(h, 64),
+        theta: std.f64.from_bits(std.bytes.load_u64_le(h, 72)),
+        eps: std.f64.from_bits(std.bytes.load_u64_le(h, 80)),
+    }
+    c.validate()?
+    let ms = c.matrices()
+    if 88 + ms.len() * 8 > HEADER { fail BadModel { why: "too many layers" } }
+    for i in 0..ms.len() { ms[i].base = std.bytes.load_u64_le(h, 88 + i * 8) }
+    (c, move ms)
+}

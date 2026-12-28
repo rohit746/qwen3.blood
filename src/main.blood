@@ -1,0 +1,302 @@
+namespace engine
+
+const USAGE: str = """
+    Runs Qwen3 models on Apple silicon.
+
+    engine pack DIR                 prepare the MLX 4-bit checkpoint in DIR (once)
+    engine chat [DIR] [options]     talk to the model
+    engine run DIR PROMPT [options] answer one prompt
+    engine bench DIR [PROMPT NEW REPS]
+                                    measure with random prompt tokens (512 128 5)
+    engine ids DIR FILE NEW [options]
+                                    continue the token ids in FILE and print ids, for testing
+    engine tokens DIR FILE          print the token ids of the text in FILE, for testing
+
+    --temp T       sampling temperature (0: always the best token)
+    --seed N       another random stream for --temp
+    --max N        most new tokens per answer (2048)
+    --ctx N        tokens the conversation can hold (8192)
+    --think        let the model reason first
+    --no-guess     never check guessed tokens in batches; the output is the same either way
+    --share S      part of prompt work given to the CPU (0.33)
+    --logits FILE  with ids: save the scores after the prompt as f32
+    """
+
+/// The checkpoint folder used when `chat` is given none.
+const DEFAULT_DIR: str = ".local/models/qwen3-1.7b-4bit"
+
+priv struct Args {
+    /// Words that are not options.
+    plain: Vec<str>
+    heat: f64 = 0.0
+    seed: u64 = 1
+    max: u64 = 2048
+    ctx: u64 = 8192
+    think: bool = false
+    guess: bool = true
+    share: Option<f64> = .None
+    logits: Option<str> = .None
+}
+
+/// A command line this program does not understand.
+@derive(Show)
+priv struct Usage { why: str }
+
+priv fn parse_args(args: [str]) -> Args fails { Usage } {
+    let a = Args { plain: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if !name.starts_with("--") {
+            a.plain.push(name.clone())
+            continue
+        }
+        if name == "--think" { a.think = true; continue }
+        if name == "--no-guess" { a.guess = false; continue }
+        if i >= args.len() { fail Usage { why: "$name needs a value" } }
+        let v = args[i]
+        i += 1
+        let bad = Usage { why: "$name does not take $v" }
+        if name == "--temp" { a.heat = std.num.parse_f64(v) catch { _ => fail bad } }
+        else if name == "--seed" { a.seed = std.num.parse_u64(v) catch { _ => fail bad } }
+        else if name == "--max" { a.max = std.num.max(1u64, std.num.parse_u64(v) catch { _ => fail bad }) }
+        else if name == "--ctx" { a.ctx = std.num.parse_u64(v) catch { _ => fail bad } }
+        else if name == "--share" { a.share = .Some(std.num.parse_f64(v) catch { _ => fail bad }) }
+        else if name == "--logits" { a.logits = .Some(v.clone()) }
+        else { fail Usage { why: "unknown option $name" } }
+    }
+    if a.ctx < 16 || a.ctx > 40960 { fail Usage { why: "--ctx must be between 16 and 40960" } }
+    if a.heat < 0.0 || a.heat > 10.0 { fail Usage { why: "--temp must be between 0 and 10" } }
+    a
+}
+
+pub bundle Device = { engine.metal.Mtl, Accelerate, std.Unsafe }
+
+priv fn Args.apply(a: Args, mut g: Engine) fails { Usage } {
+    g.heat = a.heat.to_f32()
+    g.seed = a.seed.to_u32()
+    if a.share is .Some(s) {
+        if s < 0.0 || s > 0.9 { fail Usage { why: "--share must be between 0 and 0.9" } }
+        g.share = s
+    }
+}
+
+priv fn open_weights(dir: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/packed.blood.bin"))?
+}
+
+/// Prints token text as it arrives, holding back a character that is not complete yet.
+priv struct Printer { held: std.bytes.Bytes }
+
+priv fn Printer.show(mut p: Printer, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    p.held.push_bytes(bytes)
+    let n = std.bytes.utf8_safe_prefix_len(p.held, p.held.len())
+    if n == 0 { return }
+    std.sys.Stdio.write_out(p.held.view_range(0, n))?
+    p.held.consume(n)
+}
+
+priv fn ends(id: u32) -> bool { id == TURN_END || id == END_OF_TEXT }
+
+/// One turn of a conversation: prefills the new text, streams the answer and reports the speed.
+/// `before` is the last token of the previous answer, which is not in the cache yet; returns the
+/// same for this one.
+priv fn answer(mut g: Engine, mut guesser: Guesser, t: Tokenizer, a: Args, text: str, before: Option<u32>) -> u32 needs { Device, std.tasks.Tasks, std.sys.Stdio } fails { GpuFault, ContextFull, std.sys.IoError } {
+    let ids: Vec<u32> = []
+    if before is .Some(id) {
+        if !ends(id) { ids.push(id) }
+        ids.push(TURN_END)
+        t.encode("\n", mut ids)
+    }
+    ids.push(TURN_START)
+    t.encode("user\n${engine.metal.compose(text)}", mut ids)
+    ids.push(TURN_END)
+    t.encode("\n", mut ids)
+    ids.push(TURN_START)
+    t.encode("assistant\n", mut ids)
+    if !a.think {
+        ids.push(THINK_START)
+        t.encode("\n\n", mut ids)
+        ids.push(THINK_END)
+        t.encode("\n\n", mut ids)
+    }
+    let t0 = std.perf.now_ns()
+    let last = g.prefill(ids, false)?
+    let t1 = std.perf.now_ns()
+    for id in ids { guesser.push(id) }
+    guesser.push(last)
+    let p = Printer { held: std.bytes.Bytes.new() }
+    let new: u64 = 0
+    let s = Stream.new(last, a.max - 1, a.guess)
+    while !ends(last) {
+        p.show(t.text(last))?
+        new += 1
+        let .Some(id) = g.next(mut s, mut guesser)? else { break }
+        last = id
+    }
+    g.stop(mut s)?
+    let t2 = std.perf.now_ns()
+    let speed = if new > 1 { ((new - 1).to_f64() * 1.0e9 / (t2 - t1).to_f64()).to_u64() } else { 0 }
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.eprintln("[first token ${(t1 - t0) / 1000000} ms for ${ids.len()} prompt tokens, then $new tokens at $speed tok/s]")
+    last
+}
+
+priv fn chat(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { Usage, BadModel, engine.metal.MetalError, GpuFault, std.sys.IoError } {
+    let dir = if a.plain.len() > 1 { a.plain[1].clone() } else { DEFAULT_DIR }
+    let map = open_weights(dir)?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let g = Engine.open(map.view_of(), a.ctx)?
+    a.apply(mut g)?
+    let t = Tokenizer.open(dir)?
+    let guesser = Guesser.new()
+    std.sys.Stdio.eprintln("Type a message and press Return. An empty line starts over; Control-D ends.")
+    let input = std.bytes.Bytes.new()
+    let before: Option<u32> = .None
+    loop {
+        std.sys.Stdio.write_err_bytes("\n> ")?
+        let end = std.bytes.find_byte(input, 0, input.len(), '\n')
+        while end == input.len() {
+            let had = input.len()
+            if std.sys.Stdio.read_in(mut input)? == 0 { return }
+            end = std.bytes.find_byte(input, had, input.len(), '\n')
+        }
+        let line = std.text.from_utf8_lossy(input.view_range(0, end))
+        input.consume(end + 1)
+        if line.trim().is_empty() {
+            g.reset()
+            guesser = Guesser.new()
+            before = .None
+            std.sys.Stdio.eprintln("[new conversation]")
+            continue
+        }
+        before = .Some(try { answer(mut g, mut guesser, t, a, line, before)? } catch {
+            ContextFull { capacity } => {
+                g.reset()
+                guesser = Guesser.new()
+                before = .None
+                std.sys.Stdio.eprintln("\n[the conversation filled its $capacity tokens; starting over]")
+                continue
+            }
+            _ => ?
+        })
+    }
+}
+
+priv fn run_once(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { Usage, BadModel, engine.metal.MetalError, GpuFault, ContextFull, std.sys.IoError } {
+    if a.plain.len() != 3 { fail Usage { why: "run needs DIR and PROMPT" } }
+    let map = open_weights(a.plain[1])?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let g = Engine.open(map.view_of(), a.ctx)?
+    a.apply(mut g)?
+    let _ = answer(mut g, mut Guesser.new(), Tokenizer.open(a.plain[1])?, a, a.plain[2], .None)?
+}
+
+priv fn ids(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { Usage, BadModel, engine.metal.MetalError, GpuFault, ContextFull, std.sys.IoError, std.Malformed, std.Overflow } {
+    if a.plain.len() != 4 { fail Usage { why: "ids needs DIR, FILE and NEW" } }
+    let map = open_weights(a.plain[1])?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let g = Engine.open(map.view_of(), a.ctx)?
+    a.apply(mut g)?
+    let limit = std.num.parse_u64(a.plain[3])?
+    let prompt: Vec<u32> = []
+    for w in std.sys.Fs.read_text(a.plain[2])?.split(" ") { prompt.push(std.num.parse_u64(w.trim())?.to_u32()) }
+    let guesser = Guesser.new()
+    for id in prompt { guesser.push(id) }
+    let t0 = std.perf.now_ns()
+    let first = g.prefill(prompt, a.logits.is_some())?
+    let t1 = std.perf.now_ns()
+    if a.logits is .Some(path) { std.sys.Fs.write(path, g.last_logits())? }
+    guesser.push(first)
+    let text = "$first"
+    let s = Stream.new(first, if limit > 0 { limit - 1 } else { 0 }, a.guess)
+    let new: u64 = 0
+    while g.next(mut s, mut guesser)? is .Some(id) {
+        text.push(" $id")
+        new += 1
+    }
+    let t2 = std.perf.now_ns()
+    std.sys.Stdio.write_out("$text\n")?
+    std.sys.Stdio.eprintln("prefill ${prompt.len().to_f64() * 1.0e9 / (t1 - t0).to_f64()} tok/s, decode ${new.to_f64() * 1.0e9 / (t2 - t1).to_f64()} tok/s, ${s.passes} passes for $new tokens")
+}
+
+priv fn tokens(a: Args) needs { engine.metal.Mtl, std.sys.Stdio, std.sys.Fs } fails { Usage, BadModel, std.sys.IoError, std.Malformed } {
+    if a.plain.len() != 3 { fail Usage { why: "tokens needs DIR and FILE" } }
+    let t = Tokenizer.open(a.plain[1])?
+    let out: Vec<u32> = []
+    t.encode(engine.metal.compose(std.sys.Fs.read_text(a.plain[2])?), mut out)
+    let text = ""
+    for id in out { text.push("$id ") }
+    std.sys.Stdio.write_out("$text\n")?
+}
+
+/// Times random prompt tokens and a plain greedy continuation, one token per pass.
+priv fn bench(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { Usage, BadModel, engine.metal.MetalError, GpuFault, ContextFull, std.sys.IoError, std.Malformed, std.Overflow } {
+    if a.plain.len() != 2 && a.plain.len() != 5 { fail Usage { why: "bench needs DIR, or DIR PROMPT NEW REPS" } }
+    let long = a.plain.len() == 5
+    let np = if long { std.num.parse_u64(a.plain[2])? } else { 512 }
+    let nd = if long { std.num.parse_u64(a.plain[3])? } else { 128 }
+    let reps = if long { std.num.parse_u64(a.plain[4])? } else { 5 }
+    if np == 0 || nd == 0 || reps == 0 { fail Usage { why: "bench needs numbers above 0" } }
+    let map = open_weights(a.plain[1])?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let g = Engine.open(map.view_of(), np + nd + 16)?
+    a.apply(mut g)?
+    let seed: u64 = 42
+    let prompt: Vec<u32> = []
+    for _ in 0..np {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        prompt.push(((seed >> 33) % 150000).to_u32())
+    }
+    let guesser = Guesser.new()
+    let pre: Vec<f64> = []
+    let dec: Vec<f64> = []
+    for r in 0..reps + 1 {
+        g.reset()
+        let t0 = std.perf.now_ns()
+        let first = g.prefill(prompt, false)?
+        let t1 = std.perf.now_ns()
+        let s = Stream.new(first, nd, false)
+        while g.next(mut s, mut guesser)?.is_some() {}
+        let t2 = std.perf.now_ns()
+        // The first round wakes the GPU up and is not counted.
+        if r > 0 {
+            pre.push(np.to_f64() * 1.0e9 / (t1 - t0).to_f64())
+            dec.push(nd.to_f64() * 1.0e9 / (t2 - t1).to_f64())
+        }
+    }
+    pre.sort_by { x, y => if x < y { .Less } else { .Greater } }
+    dec.sort_by { x, y => if x < y { .Less } else { .Greater } }
+    std.sys.Stdio.write_out("pp$np ${pre[reps / 2]} tok/s  tg$nd ${dec[reps / 2]} tok/s  (medians of $reps)\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    try {
+        let a = parse_args(std.os.args())?
+        let verb = if a.plain.len() > 0 { a.plain[0].clone() } else { "" }
+        provide { engine.metal.Mtl, Accelerate, std.Unsafe, std.tasks.PoolTasks } {
+            if verb == "chat" { chat(a)? }
+            else if verb == "run" { run_once(a)? }
+            else if verb == "bench" { bench(a)? }
+            else if verb == "ids" { ids(a)? }
+            else if verb == "tokens" { tokens(a)? }
+            else if verb == "pack" {
+                if a.plain.len() != 2 { fail Usage { why: "pack needs DIR" } }
+                pack_tokenizer(a.plain[1])?
+                pack(a.plain[1])?
+            } else { fail Usage { why: if verb == "" { "no command given" } else { "unknown command $verb" } } }
+        }
+        0
+    } catch {
+        Usage { why } => { std.sys.Stdio.eprintln("$why\n\n$USAGE"); 2 }
+        BadModel { why } => { std.sys.Stdio.eprintln("unusable model: $why"); 1 }
+        engine.metal.MetalError { message } => { std.sys.Stdio.eprintln("Metal: $message"); 1 }
+        GpuFault { status } => { std.sys.Stdio.eprintln("the GPU stopped with status $status"); 1 }
+        ContextFull { capacity } => { std.sys.Stdio.eprintln("the text does not fit in $capacity tokens; raise --ctx"); 1 }
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path; if the model is new, run `engine pack` first"); 1 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("malformed JSON in the checkpoint"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("malformed text or number"); 1 }
+        std.Overflow { .. } => { std.sys.Stdio.eprintln("number too large"); 1 }
+    }
+}

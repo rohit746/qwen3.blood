@@ -1,0 +1,121 @@
+/// The part of Metal the engine uses, called through the Objective-C runtime with no C shim.
+namespace engine.metal
+
+/// An Objective-C object the engine keeps for as long as the process runs, or that belongs to the
+/// surrounding autorelease pool.
+@derive(Copy)
+@repr(transparent) pub struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Pool { priv raw: u64 }
+
+/// `MTLSize`.
+@derive(Copy)
+@repr(C) pub struct Size {
+    pub w: u64
+    pub h: u64
+    pub d: u64
+}
+
+/// The kernels' `Shape` argument; see `KERNELS`.
+@derive(Copy)
+@repr(C) pub struct Shape {
+    pub tiles: u32
+    pub base: u32
+    pub pos: u32
+    pub count: u32
+    pub ctx: u32
+    pub heads: u32
+    pub kv_heads: u32
+    pub vocab: u32
+    pub slot: u32
+    pub rows: u32
+    pub flag: u32
+    pub seed: u32
+    pub theta: f32
+    pub eps: f32
+    pub heat: f32
+}
+
+pub extern service Mtl {
+    fn default_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn pool_push() -> Pool = "objc_autoreleasePoolPush"
+    fn pool_pop(p: Pool) = "objc_autoreleasePoolPop"
+
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    fn release(o: Obj) = "objc_release"
+
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc("stringWithUTF8String:") fn string(cls: Obj, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> std.ffi.CStr
+    @objc("precomposedStringWithCanonicalMapping") fn composed(s: Obj) -> Obj
+    @objc("localizedDescription") fn describe(e: Obj) -> Obj
+
+    @objc("newCommandQueue") fn new_queue(d: Obj) -> Obj
+    @objc("newBufferWithLength:options:") fn new_buffer(d: Obj, len: u64, options: u64) -> Option<Obj>
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn wrap_buffer(d: Obj, @ptr bytes: [u8], len: u64, options: u64, free: Option<Obj>) -> Option<Obj>
+    @objc("newSharedEvent") fn new_event(d: Obj) -> Obj
+    @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>
+    @objc("newLibraryWithSource:options:error:") fn new_library(d: Obj, src: Obj, options: Obj, @ptr mut err: [u64]) -> Option<Obj>
+    @objc_class("MTLCompileOptions") fn options_class() -> Obj
+    @objc("new") fn new_options(cls: Obj) -> Obj
+    @objc("setMathMode:") fn set_math_mode(o: Obj, mode: i64)
+    @objc("newFunctionWithName:") fn new_function(l: Obj, name: Obj) -> Option<Obj>
+    @objc("newComputePipelineStateWithFunction:error:") fn new_pipeline(d: Obj, f: Obj, err: Option<Obj>) -> Option<Obj>
+
+    @objc("commandBufferWithUnretainedReferences") fn command_buffer(q: Obj) -> Obj
+    @objc("computeCommandEncoderWithDispatchType:") fn compute_encoder(cb: Obj, kind: u64) -> Obj
+    @objc("setComputePipelineState:") fn set_pipeline(e: Obj, p: Obj)
+    @objc("setBuffer:offset:atIndex:") fn set_buffer(e: Obj, b: Obj, offset: u64, index: u64)
+    @objc("setThreadgroupMemoryLength:atIndex:") fn set_scratch(e: Obj, len: u64, index: u64)
+    @objc("setBytes:length:atIndex:") fn set_shape(e: Obj, s: Shape, len: u64, index: u64)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn dispatch(e: Obj, move groups: Size, move threads: Size)
+    @objc("memoryBarrierWithScope:") fn barrier(e: Obj, scope: u64)
+    @objc("endEncoding") fn end_encoding(e: Obj)
+    @objc("encodeSignalEvent:value:") fn signal(cb: Obj, event: Obj, value: u64)
+    @objc("encodeWaitForEvent:value:") fn wait_for(cb: Obj, event: Obj, value: u64)
+    @objc("signaledValue") fn event_value(event: Obj) -> u64
+    @objc("setSignaledValue:") fn set_event(event: Obj, value: u64)
+    @objc("status") fn status(cb: Obj) -> u64
+    @objc("commit") fn commit(cb: Obj)
+    @objc("waitUntilCompleted") fn wait(cb: Obj)
+    @objc("GPUStartTime") fn gpu_start(cb: Obj) -> f64
+    @objc("GPUEndTime") fn gpu_end(cb: Obj) -> f64
+}
+
+/// Metal refused a shader or a pipeline; `message` is its own explanation.
+@derive(Show)
+pub struct MetalError { pub message: str }
+
+priv fn ns(s: str) -> Obj needs { Mtl } fails { MetalError } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => fail MetalError { message: "text holds a NUL byte" } }
+        Mtl.string(Mtl.string_class(), c)
+    }
+}
+
+/// Compiles Metal source text. Strict maths keeps a token's bits the same in every batch size.
+pub fn compile(d: Obj, source: str) -> Obj needs { Mtl } fails { MetalError } {
+    let options = Mtl.new_options(Mtl.options_class())
+    Mtl.set_math_mode(options, 0)
+    let err: [u64; 1] = [0]
+    match Mtl.new_library(d, ns(source)?, options, mut err) {
+        .Some(lib) => lib
+        .None => fail MetalError { message: Mtl.utf8(Mtl.describe(Obj { raw: err[0] })).to_str() ?? "unknown Metal error" }
+    }
+}
+
+/// The compute pipeline for the kernel called `name`.
+pub fn pipeline(d: Obj, lib: Obj, name: str) -> Obj needs { Mtl } fails { MetalError } {
+    let .Some(f) = Mtl.new_function(lib, ns(name)?) else { fail MetalError { message: "no kernel named $name" } }
+    let .Some(p) = Mtl.new_pipeline(d, f, .None) else { fail MetalError { message: "no pipeline for $name" } }
+    p
+}
+
+/// `s` in Unicode's composed form (NFC), which is what tokenizers expect.
+pub fn compose(s: str) -> str needs { Mtl } {
+    let pool = Mtl.pool_push()
+    defer Mtl.pool_pop(pool)
+    let o = ns(s) catch { MetalError { .. } => return s.clone() }
+    Mtl.utf8(Mtl.composed(o)).to_str() ?? s.clone()
+}

@@ -1,0 +1,5 @@
+# Models, rival engines, Python environment, caches and builds. Safe to delete.
+/.local/
+.blood/
+__pycache__/
+.DS_Store

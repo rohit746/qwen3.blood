@@ -1,0 +1,447 @@
+/// The GPU engine: owns the weights, the key/value cache and the command stream.
+namespace engine
+
+/// Largest number of prompt tokens in one prefill pass.
+const CHUNK: u64 = 512
+/// Token batches the decode kernels are built for.
+const WIDTHS: [u64; 4] = [1, 2, 4, 8]
+/// Decode passes queued on the GPU at once.
+const DEPTH: u64 = 3
+/// `MTLCommandBufferStatus` values.
+const COMPLETED: u64 = 4
+const FAILED: u64 = 5
+const TOKEN_RING: u64 = 1024
+/// Below this many tokens a chunk is not worth waking the CPU for.
+const SHARED_MIN: u64 = 97
+/// Up to this many tokens go through the kernel with small threadgroups.
+const NARROW_MAX: u64 = 64
+/// Threadgroup bytes of the wide kernel. Asking for more than needed keeps groups from sharing a core.
+const WIDE_SCRATCH: u64 = 16384
+
+priv struct Kernels {
+    embed: engine.metal.Obj
+    qkv: Vec<engine.metal.Obj>
+    attend: Vec<engine.metal.Obj>
+    project: Vec<engine.metal.Obj>
+    gate_up: Vec<engine.metal.Obj>
+    score: Vec<engine.metal.Obj>
+    choose: engine.metal.Obj
+    wide: engine.metal.Obj
+    narrow: engine.metal.Obj
+    add_norm: engine.metal.Obj
+    add: engine.metal.Obj
+    split_heads: engine.metal.Obj
+    attend_many: engine.metal.Obj
+    activate: engine.metal.Obj
+    widen: engine.metal.Obj
+}
+
+/// Buffers shared by every pass. `x`, `xf` and `y` hold a matrix pass's input (half and float) and output.
+@derive(Copy)
+priv struct Buffers {
+    weights: engine.metal.Obj
+    keys: engine.metal.Obj
+    values: engine.metal.Obj
+    h: engine.metal.Obj
+    q: engine.metal.Obj
+    x: engine.metal.Obj
+    xf: engine.metal.Obj
+    y: engine.metal.Obj
+    tokens: engine.metal.Obj
+    best: engine.metal.Obj
+    logits: engine.metal.Obj
+}
+
+pub struct Engine {
+    pub config: Config
+    pub ctx: u64
+    /// Tokens already in the cache.
+    pub pos: u64
+    /// The part of each prefill matrix the CPU multiplies; 0 leaves it all to the GPU.
+    pub share: f64
+    /// Sampling temperature; 0 always takes the best token.
+    pub heat: f32
+    pub seed: u32
+    file: [u8]
+    mats: Vec<Mat>
+    device: engine.metal.Obj
+    queue: engine.metal.Obj
+    event: engine.metal.Obj
+    /// Last value used on `event`.
+    ticket: u64
+    k: Kernels
+    b: Buffers
+    slot: u64
+}
+
+priv fn buffer(d: engine.metal.Obj, bytes: u64) -> engine.metal.Obj needs { engine.metal.Mtl } fails { engine.metal.MetalError } {
+    let .Some(b) = engine.metal.Mtl.new_buffer(d, bytes, 0) else { fail engine.metal.MetalError { message: "cannot allocate $bytes bytes" } }
+    b
+}
+
+/// The versions of one decode kernel for each of `WIDTHS`.
+priv fn family(d: engine.metal.Obj, lib: engine.metal.Obj, name: str) -> Vec<engine.metal.Obj> needs { engine.metal.Mtl } fails { engine.metal.MetalError } {
+    let out: Vec<engine.metal.Obj> = []
+    for t in WIDTHS { out.push(engine.metal.pipeline(d, lib, "$name$t")?) }
+    out
+}
+
+/// Shares a mapped packed model with the GPU without copying it, compiles the kernels and
+/// allocates the cache. `file` must stay mapped for as long as the engine is used.
+pub fn Engine.open(file: [u8], ctx: u64) -> Engine from { file } needs { engine.metal.Mtl } fails { BadModel, engine.metal.MetalError } {
+    let (c, mats) = decode_header(file)?
+    if file.len() != c.file_bytes() { fail BadModel { why: "file is truncated" } }
+    let .Some(d) = engine.metal.Mtl.default_device() else { fail engine.metal.MetalError { message: "no Metal device" } }
+    let .Some(weights) = engine.metal.Mtl.wrap_buffer(d, file, c.file_bytes(), 0, .None) else { fail engine.metal.MetalError { message: "cannot share the weights with the GPU" } }
+    let lib = engine.metal.compile(d, KERNELS)?
+    let k = Kernels {
+        embed: engine.metal.pipeline(d, lib, "embed")?,
+        qkv: family(d, lib, "qkv")?,
+        attend: [engine.metal.pipeline(d, lib, "attend1")?, engine.metal.pipeline(d, lib, "attend2")?],
+        project: family(d, lib, "project")?,
+        gate_up: family(d, lib, "gate_up")?,
+        score: family(d, lib, "score")?,
+        choose: engine.metal.pipeline(d, lib, "choose")?,
+        wide: engine.metal.pipeline(d, lib, "wide")?,
+        narrow: engine.metal.pipeline(d, lib, "narrow")?,
+        add_norm: engine.metal.pipeline(d, lib, "add_norm")?,
+        add: engine.metal.pipeline(d, lib, "add")?,
+        split_heads: engine.metal.pipeline(d, lib, "split_heads")?,
+        attend_many: engine.metal.pipeline(d, lib, "attend_many")?,
+        activate: engine.metal.pipeline(d, lib, "activate")?,
+        widen: engine.metal.pipeline(d, lib, "widen")?,
+    }
+    let cache = c.layers * c.kv_heads * c.head_dim * ctx * 2
+    let b = Buffers {
+        weights,
+        keys: buffer(d, cache)?,
+        values: buffer(d, cache)?,
+        h: buffer(d, CHUNK * c.hidden * 4)?,
+        q: buffer(d, CHUNK * c.hidden * 4)?,
+        x: buffer(d, CHUNK * c.ffn * 2)?,
+        xf: buffer(d, CHUNK * c.ffn * 4)?,
+        y: buffer(d, CHUNK * c.ffn * 8)?,
+        tokens: buffer(d, TOKEN_RING * 4 + CHUNK * 4)?,
+        best: buffer(d, 16 * 8 * 8)?,
+        logits: buffer(d, 8 * c.vocab * 4)?,
+    }
+    Engine { config: c, ctx, pos: 0, file, share: 0.33, heat: 0.0, seed: 1, mats, device: d, queue: engine.metal.Mtl.new_queue(d), event: engine.metal.Mtl.new_event(d), ticket: 0, k, b, slot: 0 }
+}
+
+/// One buffer argument: the buffer, a byte offset into it and its slot in the kernel's signature.
+@derive(Copy)
+priv struct Arg { b: engine.metal.Obj, at: u64, slot: u64 }
+
+priv fn arg(b: engine.metal.Obj, at: u64, slot: u64) -> Arg { Arg { b, at, slot } }
+
+/// Encodes one dispatch of `groups` threadgroups of `threads` threads.
+priv fn run(e: engine.metal.Obj, kernel: engine.metal.Obj, s: engine.metal.Shape, args: [Arg], groups: (u64, u64), threads: u64) needs { engine.metal.Mtl } {
+    engine.metal.Mtl.set_pipeline(e, kernel)
+    engine.metal.Mtl.set_shape(e, s, 60, 1)
+    for a in args { engine.metal.Mtl.set_buffer(e, a.b, a.at, a.slot) }
+    engine.metal.Mtl.dispatch(e, engine.metal.Size { w: groups.0, h: groups.1, d: 1 }, engine.metal.Size { w: threads, h: 1, d: 1 })
+}
+
+priv fn Engine.shape(g: Engine, m: Mat, pos: u64, count: u64) -> engine.metal.Shape {
+    engine.metal.Shape {
+        tiles: m.tiles.to_u32(), base: m.base.to_u32(), pos: pos.to_u32(), count: count.to_u32(),
+        ctx: g.ctx.to_u32(), heads: g.config.heads.to_u32(), kv_heads: g.config.kv_heads.to_u32(),
+        vocab: g.config.vocab.to_u32(), slot: g.slot.to_u32(), rows: g.config.hidden.to_u32(), flag: 0, seed: g.seed,
+        theta: g.config.theta.to_f32(), eps: g.config.eps.to_f32(), heat: g.heat,
+    }
+}
+
+/// Byte offset of layer `l`'s norms; the final norm is layer `layers`.
+priv fn Engine.norms(g: Engine, l: u64) -> u64 { g.config.norms_offset() + l * (2 * g.config.hidden + 2 * g.config.head_dim) * 4 }
+priv fn Engine.cache_at(g: Engine, l: u64) -> u64 { l * g.config.kv_heads * g.config.head_dim * g.ctx * 2 }
+
+/// Encodes every layer for `WIDTHS[wi]` tokens starting at `pos`, reading ids at `from` in the
+/// token buffer and leaving each one's best next token at `to`.
+priv fn Engine.encode_decode(g: Engine, e: engine.metal.Obj, wi: u64, pos: u64, from: u64, to: u64, keep_logits: bool) needs { engine.metal.Mtl } {
+    let t = WIDTHS[wi]
+    let simds: u64 = if t > 1 { 2 } else { 1 }
+    let c = g.config
+    let b = g.b
+    let w = b.weights
+    run(e, g.k.embed, g.shape(g.mats[0], pos, t), [arg(w, g.mats[0].offset, 0), arg(b.tokens, from * 4, 2), arg(b.h, 0, 3)], (c.hidden / 256, t), 256)
+    for l in 0..c.layers {
+        let n = g.norms(l)
+        let cache = g.cache_at(l)
+        let m = g.mats[1 + l * 4]
+        engine.metal.Mtl.set_scratch(e, t * c.head_dim * 4, 0)
+        run(e, g.k.qkv[wi], g.shape(m, pos, t), [arg(w, m.offset, 0), arg(b.h, 0, 2), arg(w, n, 3), arg(w, n + 2 * c.hidden * 4, 4), arg(b.q, 0, 5), arg(b.keys, cache, 6), arg(b.values, cache, 7)], (c.heads + 2 * c.kv_heads, 1), 512 * simds)
+        engine.metal.Mtl.set_scratch(e, 9216, 0)
+        let ai = std.num.min(wi, 1u64)
+        run(e, g.k.attend[ai], g.shape(m, pos, t), [arg(b.q, 0, 5), arg(b.keys, cache, 6), arg(b.values, cache, 7), arg(b.x, 0, 8)], (c.kv_heads, t / WIDTHS[ai]), 512)
+        let o = g.mats[2 + l * 4]
+        run(e, g.k.project[wi], g.shape(o, pos, t), [arg(w, o.offset, 0), arg(b.h, 0, 2), arg(b.x, 0, 8)], (o.blocks, 1), 32 * simds)
+        let u = g.mats[3 + l * 4]
+        run(e, g.k.gate_up[wi], engine.metal.Shape { rows: c.ffn.to_u32(), ..g.shape(u, pos, t) }, [arg(w, u.offset, 0), arg(b.h, 0, 2), arg(w, n + c.hidden * 4, 3), arg(b.x, 0, 8)], (u.blocks, 1), 32 * simds)
+        let d = g.mats[4 + l * 4]
+        run(e, g.k.project[wi], g.shape(d, pos, t), [arg(w, d.offset, 0), arg(b.h, 0, 2), arg(b.x, 0, 8)], (d.blocks, 1), 32 * simds)
+    }
+    g.encode_score(e, wi, 0, pos, to, keep_logits)
+}
+
+/// Encodes the vocabulary scores of `WIDTHS[wi]` rows of `h` from row `row`, whose
+/// first is at `pos`, and the choice of the best tokens.
+priv fn Engine.encode_score(g: Engine, e: engine.metal.Obj, wi: u64, row: u64, pos: u64, token_at: u64, keep_logits: bool) needs { engine.metal.Mtl } {
+    let t = WIDTHS[wi]
+    let m = g.mats[0]
+    let b = g.b
+    let s = engine.metal.Shape { flag: if keep_logits { 1 } else { 0 }, ..g.shape(m, pos, t) }
+    engine.metal.Mtl.set_scratch(e, 512, 0)
+    run(e, g.k.score[wi], s, [arg(b.weights, m.offset, 0), arg(b.h, row * g.config.hidden * 4, 2), arg(b.weights, g.norms(g.config.layers), 3), arg(b.best, 0, 4), arg(b.logits, 0, 5)], (m.blocks / 8 * if t > 1 { 2 } else { 1 }, 1), 256)
+    run(e, g.k.choose, s, [arg(b.best, 0, 4), arg(b.tokens, token_at * 4, 2)], (1, 1), 8)
+}
+
+/// Row blocks of `m` the GPU multiplies when the CPU takes `share` of the rows.
+priv fn gpu_blocks(m: Mat, share: f64) -> u64 { (m.blocks.to_f64() * (1.0 - share) / 4.0).round().to_u64() * 4 }
+
+/// The matrix passes of a prefill chunk, `4 * layers` of them, each split between the two
+/// processors. For pass `i` the GPU signals `ticket + 2i + 1` once the input is ready and waits
+/// for `ticket + 2i + 2` before using the output.
+@derive(Copy)
+priv struct Split { cb: engine.metal.Obj, share: f64, ticket: u64, tokens: u64 }
+
+/// Encodes one matrix pass and returns the encoder to go on with.
+priv fn Engine.wide_pass(g: Engine, sp: Split, e: engine.metal.Obj, pass: u64, s: engine.metal.Shape) -> engine.metal.Obj needs { engine.metal.Mtl } {
+    let b = g.b
+    let m = g.mats[pass + 1]
+    let args = [arg(b.weights, m.offset, 0), arg(b.x, 0, 2), arg(b.y, 0, 3)]
+    if sp.share == 0.0 {
+        if sp.tokens <= NARROW_MAX {
+            engine.metal.Mtl.set_scratch(e, WIDE_SCRATCH / 4, 0)
+            run(e, g.k.narrow, s, args, (m.blocks, (sp.tokens + 31) / 32), 32)
+        } else {
+            engine.metal.Mtl.set_scratch(e, WIDE_SCRATCH, 0)
+            run(e, g.k.wide, s, args, (m.blocks / 4, (sp.tokens + 127) / 128), 128)
+        }
+        return e
+    }
+    engine.metal.Mtl.end_encoding(e)
+    engine.metal.Mtl.signal(sp.cb, g.event, sp.ticket + 2 * pass + 1)
+    let own = engine.metal.Mtl.compute_encoder(sp.cb, 0)
+    engine.metal.Mtl.set_scratch(own, WIDE_SCRATCH, 0)
+    run(own, g.k.wide, s, args, (gpu_blocks(m, sp.share) / 4, (sp.tokens + 127) / 128), 128)
+    engine.metal.Mtl.end_encoding(own)
+    engine.metal.Mtl.wait_for(sp.cb, g.event, sp.ticket + 2 * pass + 2)
+    let next = engine.metal.Mtl.compute_encoder(sp.cb, 0)
+    next
+}
+
+/// Encodes a prefill chunk of `n` tokens whose ids start the prompt area of the token buffer.
+/// `last` also scores the chunk's final token.
+priv fn Engine.encode_prefill(g: Engine, sp: Split, n: u64, last: bool, token_at: u64, keep_logits: bool) needs { engine.metal.Mtl } {
+    let c = g.config
+    let b = g.b
+    let w = b.weights
+    let pos = g.pos
+    let e = engine.metal.Mtl.compute_encoder(sp.cb, 0)
+    run(e, g.k.embed, g.shape(g.mats[0], pos, n), [arg(w, g.mats[0].offset, 0), arg(b.tokens, TOKEN_RING * 4, 2), arg(b.h, 0, 3)], (c.hidden / 256, n), 256)
+    for l in 0..c.layers {
+        let norms = g.norms(l)
+        let cache = g.cache_at(l)
+        let s = g.shape(g.mats[1 + l * 4], pos, n)
+        run(e, g.k.add_norm, engine.metal.Shape { flag: if l > 0 { 1 } else { 0 }, ..s }, [arg(b.h, 0, 2), arg(w, norms, 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (n, 1), 32)
+        let heads = engine.metal.Shape { rows: c.qkv_rows().to_u32(), ..s }
+        e = g.wide_pass(sp, e, l * 4, heads)
+        run(e, g.k.split_heads, heads, [arg(b.y, 0, 3), arg(w, norms + 2 * c.hidden * 4, 4), arg(b.q, 0, 5), arg(b.keys, cache, 6), arg(b.values, cache, 7)], (c.heads + 2 * c.kv_heads, n), 32)
+        engine.metal.Mtl.set_scratch(e, 21504, 0)
+        run(e, g.k.attend_many, s, [arg(b.q, 0, 5), arg(b.keys, cache, 6), arg(b.values, cache, 7), arg(b.x, 0, 8)], (c.heads, (n + 31) / 32), 128)
+        if sp.share > 0.0 { run(e, g.k.widen, s, [arg(b.x, 0, 5), arg(b.xf, 0, 6)], (c.hidden / 256 * n, 1), 64) }
+        e = g.wide_pass(sp, e, l * 4 + 1, g.shape(g.mats[2 + l * 4], pos, n))
+        run(e, g.k.add_norm, engine.metal.Shape { flag: 1, ..s }, [arg(b.h, 0, 2), arg(w, norms + c.hidden * 4, 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (n, 1), 32)
+        e = g.wide_pass(sp, e, l * 4 + 2, engine.metal.Shape { rows: (2 * c.ffn).to_u32(), ..g.shape(g.mats[3 + l * 4], pos, n) })
+        run(e, g.k.activate, s, [arg(b.y, 0, 3), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (c.ffn / 256 * n, 1), 64)
+        e = g.wide_pass(sp, e, l * 4 + 3, g.shape(g.mats[4 + l * 4], pos, n))
+    }
+    run(e, g.k.add, g.shape(g.mats[0], pos, n), [arg(b.h, 0, 2), arg(b.y, 0, 4)], (c.hidden / 256 * n, 1), 64)
+    if last { g.encode_score(e, 0, n - 1, pos + n - 1, token_at, keep_logits) }
+    engine.metal.Mtl.end_encoding(e)
+}
+
+/// The CPU's side of a chunk: its rows of every matrix pass, handing over at each one.
+priv fn Engine.work_along(g: Engine, sp: Split, n: u64) needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } {
+    let x = std.ffi.MutPtr.from_raw<f32>(engine.metal.Mtl.contents(g.b.xf).raw())
+    let y = std.ffi.MutPtr.from_raw<f32>(engine.metal.Mtl.contents(g.b.y).raw())
+    let at: u64 = 0
+    // Set when the GPU gives up; the caller reports it once this returns.
+    let dead = false
+    multiply_pieces(g.file, pieces(g.mats, sp.share)) { r =>
+        if r.piece.first == gpu_blocks(r.piece.m, sp.share) {
+            while !dead && engine.metal.Mtl.event_value(g.event) < sp.ticket + 2 * at + 1 {
+                if engine.metal.Mtl.status(sp.cb) == FAILED { dead = true }
+            }
+        }
+        if !dead { multiply_piece(r, n, x, y, r.piece.m.rows()) }
+        if r.piece.first + r.piece.blocks == r.piece.m.blocks {
+            engine.metal.Mtl.set_event(g.event, sp.ticket + 2 * at + 2)
+            at += 1
+        }
+    }
+}
+
+/// The GPU stopped before finishing a pass.
+@derive(Copy, Show)
+pub struct GpuFault { pub status: u64 }
+
+priv fn finish(cb: engine.metal.Obj) needs { engine.metal.Mtl } fails { GpuFault } {
+    engine.metal.Mtl.wait(cb)
+    let status = engine.metal.Mtl.status(cb)
+    engine.metal.Mtl.release(cb)
+    if status != COMPLETED { fail GpuFault { status } }
+}
+
+/// The prompt or reply does not fit in the cache.
+@derive(Copy, Show)
+pub struct ContextFull { pub capacity: u64 }
+
+priv fn Engine.put_token(g: Engine, at: u64, id: u32) needs { engine.metal.Mtl, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(engine.metal.Mtl.contents(g.b.tokens).raw()).write_at(at, id)
+}
+priv fn Engine.token_at(g: Engine, at: u64) -> u32 needs { engine.metal.Mtl, std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(engine.metal.Mtl.contents(g.b.tokens).raw()).read_at(at)
+}
+
+/// Runs the prompt through the model and returns the first token of the reply.
+pub fn Engine.prefill(mut g: Engine, prompt: [u32], keep_logits: bool) -> u32 needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
+    if prompt.len() == 0 || g.pos + prompt.len() >= g.ctx { fail ContextFull { capacity: g.ctx } }
+    let done: u64 = 0
+    while done < prompt.len() {
+        let n = std.num.min(CHUNK, prompt.len() - done)
+        for i in 0..n { g.put_token(TOKEN_RING + i, prompt[done + i]) }
+        let pool = engine.metal.Mtl.pool_push()
+        let cb = engine.metal.Mtl.retain(engine.metal.Mtl.command_buffer(g.queue))
+        g.slot = (g.slot + 1) % 16
+        let sp = Split { cb, share: if n >= SHARED_MIN { g.share } else { 0.0 }, ticket: g.ticket, tokens: n }
+        g.encode_prefill(sp, n, done + n == prompt.len(), 0, keep_logits)
+        engine.metal.Mtl.commit(cb)
+        engine.metal.Mtl.pool_pop(pool)
+        if sp.share > 0.0 {
+            g.work_along(sp, n)
+            g.ticket += 8 * g.config.layers
+        }
+        finish(cb)?
+        g.pos += n
+        done += n
+    }
+    g.token_at(0)
+}
+
+/// Encodes and submits one decode pass; see `encode_decode`.
+priv fn Engine.submit(mut g: Engine, wi: u64, pos: u64, from: u64, to: u64) -> engine.metal.Obj needs { engine.metal.Mtl } {
+    let pool = engine.metal.Mtl.pool_push()
+    let cb = engine.metal.Mtl.retain(engine.metal.Mtl.command_buffer(g.queue))
+    let e = engine.metal.Mtl.compute_encoder(cb, 0)
+    g.slot = (g.slot + 1) % 16
+    g.encode_decode(e, wi, pos, from, to, false)
+    engine.metal.Mtl.end_encoding(e)
+    engine.metal.Mtl.commit(cb)
+    engine.metal.Mtl.pool_pop(pool)
+    cb
+}
+
+/// A reply being generated: the passes on the GPU and the tokens not handed out yet.
+pub struct Stream {
+    /// Decode passes run so far.
+    pub passes: u64
+    speculate: bool
+    /// Tokens still to produce.
+    left: u64
+    /// The latest token, which no pass has read yet.
+    last: u32
+    queued: [Option<engine.metal.Obj>; 3]
+    sent: u64
+    read: u64
+    /// Whether to keep the chain of queued passes full.
+    extend: bool
+    /// Tokens accepted by a batched pass, and how many of them were handed out.
+    ready: Vec<u32>
+    given: u64
+}
+
+/// Starts a reply of up to `limit` tokens after `first`, the token `prefill` returned.
+pub fn Stream.new(first: u32, limit: u64, speculate: bool) -> Stream {
+    Stream { passes: 0, speculate, left: limit, last: first, queued: [.None, .None, .None], sent: 0, read: 0, extend: true, ready: [], given: 0 }
+}
+
+/// The next token of the reply, or none after the limit.
+///
+/// Passes are normally chained on the GPU: each reads the token the previous one chose, so the CPU
+/// never sits between two tokens. When `guesser`, which must have seen all the text so far, expects
+/// a clear gain, the chain is drained and one pass checks several guessed tokens.
+pub fn Engine.next(mut g: Engine, mut s: Stream, mut guesser: Guesser) -> Option<u32> needs { engine.metal.Mtl, std.Unsafe } fails { GpuFault, ContextFull } {
+    if s.sent == s.read && s.given == s.ready.len() {
+        if s.left == 0 { return .None }
+        if g.pos >= g.ctx { fail ContextFull { capacity: g.ctx } }
+        let wi: u64 = 0
+        if s.speculate { wi = guesser.plan(std.num.min(s.left, g.ctx - g.pos)).0 }
+        g.put_token(0, s.last)
+        s.sent = 0
+        s.read = 0
+        s.extend = true
+        if wi > 0 { g.check_guesses(mut s, guesser, wi)? }
+    }
+    if s.given < s.ready.len() {
+        let token = s.ready[s.given]
+        s.given += 1
+        guesser.push(token)
+        return .Some(token)
+    }
+    while s.extend && s.sent - s.read < std.num.min(DEPTH, s.left) && g.pos + (s.sent - s.read) < g.ctx {
+        s.queued[s.sent % DEPTH] = .Some(g.submit(0, g.pos + (s.sent - s.read), s.sent % TOKEN_RING, (s.sent + 1) % TOKEN_RING))
+        s.sent += 1
+    }
+    if s.sent == s.read { fail ContextFull { capacity: g.ctx } }
+    if s.queued[s.read % DEPTH] is .Some(cb) { finish(cb)? }
+    s.read += 1
+    s.passes += 1
+    s.left -= 1
+    s.last = g.token_at(s.read % TOKEN_RING)
+    g.pos += 1
+    guesser.push(s.last)
+    // Draining costs a little, so leave the chain only for a clear gain.
+    if s.speculate && guesser.plan(s.left).1 > 1.15 { s.extend = false }
+    .Some(s.last)
+}
+
+/// One pass over the last token and the guesses after it; the right ones become ready.
+priv fn Engine.check_guesses(mut g: Engine, mut s: Stream, guesser: Guesser, wi: u64) needs { engine.metal.Mtl, std.Unsafe } fails { GpuFault } {
+    let width = WIDTHS[wi]
+    for i in 1..width { g.put_token(i, guesser.guess(i - 1)) }
+    finish(g.submit(wi, g.pos, 0, 8))?
+    s.passes += 1
+    s.ready.clear()
+    s.given = 0
+    for i in 0..width {
+        s.last = g.token_at(8 + i)
+        s.ready.push(s.last)
+        // The pass read the next guess; what follows it only counts if that was this token.
+        if i + 1 < width && guesser.guess(i) != s.last { break }
+    }
+    g.pos += s.ready.len()
+    s.left -= s.ready.len()
+}
+
+/// Ends a reply early or late: waits for queued passes and forgets tokens that were not handed out.
+pub fn Engine.stop(mut g: Engine, mut s: Stream) needs { engine.metal.Mtl } fails { GpuFault } {
+    while s.read < s.sent {
+        if s.queued[s.read % DEPTH] is .Some(cb) { finish(cb)? }
+        s.read += 1
+    }
+    g.pos -= s.ready.len() - s.given
+    s.given = s.ready.len()
+    s.left = 0
+}
+
+/// Empties the cache.
+pub fn Engine.reset(mut g: Engine) { g.pos = 0 }
+
+/// The scores kept by the last pass that asked for them, as little-endian `f32` bytes.
+pub fn Engine.last_logits(g: Engine) -> Vec<u8> needs { engine.metal.Mtl, std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u32>(engine.metal.Mtl.contents(g.b.logits).raw())
+    let out = std.bytes.Bytes.with_capacity(g.config.vocab * 4)
+    for i in 0..g.config.vocab { out.push_u32_le(p.read_at(i)) }
+    out.into_vec()
+}

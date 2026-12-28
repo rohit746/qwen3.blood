@@ -1,0 +1,128 @@
+/// The CPU's share of prefill: unpacks the last rows of each matrix to floats on one thread and
+/// multiplies them on another through Accelerate, which runs on the chip's matrix unit.
+namespace engine
+
+priv const ROW_MAJOR: i32 = 101
+priv const PLAIN: i32 = 111
+priv const TRANSPOSED: i32 = 112
+
+priv extern service Accelerate {
+    fn sgemm(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32, a: std.ffi.MutPtr<f32>, lda: i32, @ptr b: [f32], ldb: i32, beta: f32, c: std.ffi.MutPtr<f32>, ldc: i32) = "cblas_sgemm"
+}
+
+/// Some row blocks of one matrix, multiplied for stage `stage` of a chunk.
+@derive(Copy)
+priv struct Piece { m: Mat, first: u64, blocks: u64, stage: u64 }
+
+/// Unpacked weights waiting for the multiplying thread.
+const SLOTS: u64 = 3
+/// Floats in one slot: small pieces waste the matrix unit, large ones waste memory.
+const SLOT_FLOATS: u64 = 1 << 22
+
+/// Writes `blocks` row blocks of `m`, from block `first`, to `out` as rows of floats.
+pub fn unpack_rows(file: [u8], m: Mat, first: u64, blocks: u64, mut out: [f32]) {
+    let cols = m.cols()
+    let masks = std.simd.u32x8.from_array([0xF, 0xF0, 0xF00, 0xF000, 0xF0000, 0xF00000, 0xF000000, 0xF0000000])
+    let steps = std.simd.f32x8.from_array([1.0, 0.0625, 0.00390625, 0.000244140625, 0.0000152587890625, 0.00000095367431640625, 0.000000059604644775390625, 0.0000000037252902984619140625])
+    for b in 0..blocks {
+        for t in 0..m.tiles {
+            let tile = m.offset + ((first + b) * m.tiles + t) * TILE
+            for r in 0..8u64 {
+                let row = (b * 8 + r) * cols + t * 256
+                for g in 0..4u64 {
+                    let word = std.bytes.load_u16_le(file, tile + 1024 + (g * 8 + r) * 2).to_u32()
+                    let bias = group_bias(word, m.base.to_u32())
+                    let scale = std.simd.f32x8.mul(steps, std.simd.f32x8.splat(group_scale(word, bias)))
+                    let base = std.simd.f32x8.splat(bias)
+                    for l in 0..8u64 {
+                        let codes = std.simd.u32x8.splat(std.bytes.load_u32_le(file, tile + ((g * 8 + l) * 8 + r) * 4))
+                        let v = std.simd.u32x8.to_f32(codes & masks)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, scale, base), mut out, row + (g * 8 + l) * 8)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The bias in a group word.
+@overflow(wrap)
+@inline
+pub fn group_bias(word: u32, base: u32) -> f32 {
+    std.f32.from_bits((((word & 0x7FF0) << 12u32) + (base << 23u32)) | ((word & 0x8000) << 16u32))
+}
+
+/// The scale in a group word, given its bias: the quantizer's own bfloat16 value.
+@inline
+pub fn group_scale(word: u32, bias: f32) -> f32 {
+    std.f32.from_bits(bf16_bits(bias * (-1.0f32 / (word & 15).to_f32())) << 16u32)
+}
+
+/// The pieces of the last `share` of every matrix of a chunk, in the order prefill needs them.
+priv fn pieces(mats: [Mat], share: f64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 1..mats.len() {
+        let m = mats[i]
+        let step = SLOT_FLOATS / (m.cols() * 8)
+        let at = gpu_blocks(m, share)
+        while at < m.blocks {
+            let n = std.num.min(step, m.blocks - at)
+            out.push(Piece { m, first: at, blocks: n, stage: i - 1 })
+            at += n
+        }
+    }
+    out
+}
+
+/// A piece with its weights unpacked.
+priv struct Ready { piece: Piece, weights: Vec<f32> }
+
+/// Times half of every matrix on the CPU alone: billions of weight-token products per second.
+pub fn bench_cpu(file: [u8], mats: [Mat], n: u64) -> f64 needs { Accelerate, std.tasks.Tasks, std.Unsafe, engine.metal.Mtl } fails { engine.metal.MetalError } {
+    let plan = pieces(mats, 0.5)
+    let .Some(d) = engine.metal.Mtl.default_device() else { return 0.0 }
+    let x = std.ffi.MutPtr.from_raw<f32>(engine.metal.Mtl.contents(buffer(d, n * 6144 * 4)?).raw())
+    let y = std.ffi.MutPtr.from_raw<f32>(engine.metal.Mtl.contents(buffer(d, n * 12288 * 4)?).raw())
+    let work: u64 = 0
+    let t0 = std.perf.now_ns()
+    multiply_pieces(file, plan) { r =>
+        multiply_piece(r, n, x, y, r.piece.m.rows())
+        work += r.piece.blocks * 8 * r.piece.m.cols() * n
+    }
+    work.to_f64() / (std.perf.now_ns() - t0).to_f64()
+}
+
+/// y[token][row] = x[token] . weights[row] for the piece's rows.
+priv fn multiply_piece(r: Ready, n: u64, x: std.ffi.MutPtr<f32>, y: std.ffi.MutPtr<f32>, stride: u64) needs { Accelerate, std.Unsafe } {
+    let k = r.piece.m.cols().to_i32()
+    Accelerate.sgemm(ROW_MAJOR, PLAIN, TRANSPOSED, n.to_i32(), (r.piece.blocks * 8).to_i32(), k, 1.0, x, k, r.weights, k, 0.0, y.add(r.piece.first * 8), stride.to_i32())
+}
+
+/// Unpacks every piece of `plan` into buffers from `empty` and sends them to `full`.
+priv fn feed(file: [u8], plan: [Piece], empty: std.sync.Channel<Vec<f32>>, full: std.sync.Channel<Ready>) {
+    for p in plan {
+        let weights = empty.recv() catch { std.sync.ChannelClosed { .. } => return }
+        unpack_rows(file, p.m, p.first, p.blocks, mut weights.view_of_mut())
+        let _ = full.try_send(Ready { piece: p, weights: move weights })
+    }
+}
+
+/// Unpacks `plan` on another thread, a few pieces ahead, and gives each one to `use` in order.
+@inline
+priv fn multiply_pieces(file: [u8], plan: [Piece], use: Ready -> ()) needs { std.tasks.Tasks } {
+    let empty: std.sync.Channel<Vec<f32>> = std.sync.Channel.new(0)
+    let full: std.sync.Channel<Ready> = std.sync.Channel.new(0)
+    for _ in 0..SLOTS { let _ = empty.try_send(Vec.filled(SLOT_FLOATS, 0.0f32)) }
+    scope {
+        let feeder = fork { feed(file, plan, empty, full) }
+        for _ in 0..plan.len() {
+            let r = full.recv() catch { std.sync.ChannelClosed { .. } => break }
+            use(r)
+            let Ready { weights, .. } = move r
+            let _ = empty.try_send(move weights)
+        }
+        let _ = feeder.join()
+    }
+    std.sync.Channel.release(move empty)
+    std.sync.Channel.release(move full)
+}

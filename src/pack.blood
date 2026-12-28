@@ -1,0 +1,206 @@
+/// Turns an MLX 4-bit checkpoint (safetensors) into the packed file, checking on every group that
+/// the original scale comes back bit for bit.
+namespace engine
+
+/// A tensor inside the checkpoint: byte range within the mapped file.
+@derive(Copy)
+priv struct Tensor { from: u64, to: u64 }
+
+/// The three tensors of a quantized matrix.
+@derive(Copy)
+priv struct Quant { codes: Tensor, scales: Tensor, biases: Tensor }
+
+/// Where packed row `r` of a fused matrix comes from: matrix `m`, row `r` of it.
+@derive(Copy)
+priv struct Source { m: u64, r: u64 }
+
+priv fn tensor(header: std.json.Cursor, data: u64, name: str) -> Tensor fails { std.json.Bad } {
+    let o = header.field(name)?.field("data_offsets")?
+    Tensor { from: data + o.index(0)?.as_u64()?, to: data + o.index(1)?.as_u64()? }
+}
+
+priv fn quant(header: std.json.Cursor, data: u64, name: str) -> Quant fails { std.json.Bad } {
+    Quant {
+        codes: tensor(header, data, "$name.weight")?,
+        scales: tensor(header, data, "$name.scales")?,
+        biases: tensor(header, data, "$name.biases")?,
+    }
+}
+
+/// Rounds an `f32` to the nearest bfloat16, ties to even, and returns its 16 bits.
+@overflow(wrap)
+pub fn bf16_bits(x: f32) -> u32 {
+    let u = x.to_bits()
+    (u + 0x7fff + ((u >> 16u32) & 1)) >> 16u32
+}
+
+/// Packs one group's bias and scale (bfloat16 bits) into 16 bits, or `.None` if they cannot be
+/// recovered exactly from them.
+pub fn pack_group(scale: u32, bias: u32, base: u32) -> Option<u32> {
+    let s = std.f32.from_bits(scale << 16u32)
+    let b = std.f32.from_bits(bias << 16u32)
+    if s == 0.0 { return .None }
+    let k = (-b / s).round().to_u32()
+    let exponent = (bias >> 7u32) & 255
+    if k < 1 || k > 15 || exponent < base || exponent - base > 15 { return .None }
+    if bf16_bits(b * (-1.0f32 / k.to_f32())) != scale { return .None }
+    .Some((bias & 0x8000) | ((exponent - base) << 11u32) | ((bias & 127) << 4u32) | k)
+}
+
+priv fn lowest_exponent(file: [u8], q: Quant) -> u64 {
+    let low: u32 = 255
+    let at = q.biases.from
+    while at < q.biases.to {
+        let e = (std.bytes.load_u16_le(file, at).to_u32() >> 7u32) & 255
+        if e < low { low = e }
+        at += 2
+    }
+    low.to_u64()
+}
+
+/// Writes one row block (8 rows) of a packed matrix into `out`; false if a group does not fit.
+priv fn pack_block(file: [u8], qs: [Quant], rows: [Source], tiles: u64, base: u32, mut out: [u8]) -> bool {
+    for k in 0..8u64 {
+        let q = qs[rows[k].m]
+        let codes = q.codes.from + rows[k].r * tiles * 128
+        let groups = rows[k].r * tiles * 4 * 2
+        for t in 0..tiles {
+            let tile = t * TILE
+            for l in 0..32u64 {
+                std.bytes.store_u32_le_slice(mut out, tile + (l * 8 + k) * 4, std.bytes.load_u32_le(file, codes + t * 128 + l * 4))
+            }
+            for g in 0..4u64 {
+                let at = groups + (t * 4 + g) * 2
+                let s = std.bytes.load_u16_le(file, q.scales.from + at).to_u32()
+                let b = std.bytes.load_u16_le(file, q.biases.from + at).to_u32()
+                let .Some(word) = pack_group(s, b, base) else { return false }
+                let to = tile + 1024 + (g * 8 + k) * 2
+                out[to] = word.to_u8()
+                out[to + 1] = (word >> 8u32).to_u8()
+            }
+        }
+    }
+    true
+}
+
+priv fn put_floats(file: [u8], t: Tensor, mut out: std.bytes.Bytes) {
+    let at = t.from
+    while at < t.to {
+        out.push_u32_le(std.bytes.load_u16_le(file, at).to_u32() << 16u32)
+        at += 2
+    }
+}
+
+/// The packed-row order of one fused matrix.
+priv fn row_order(part: u64, c: Config) -> Vec<Source> {
+    let out: Vec<Source> = []
+    match part {
+        0 => {
+            for r in 0..c.heads * c.head_dim { out.push(Source { m: 0, r }) }
+            for r in 0..c.kv_heads * c.head_dim { out.push(Source { m: 1, r }) }
+            for r in 0..c.kv_heads * c.head_dim { out.push(Source { m: 2, r }) }
+        }
+        2 => {
+            for b in 0..c.ffn / 4 {
+                for m in 0..2u64 {
+                    for r in 0..4u64 { out.push(Source { m, r: b * 4 + r }) }
+                }
+            }
+        }
+        _ => for r in 0..c.hidden { out.push(Source { m: 0, r }) }
+    }
+    out
+}
+
+/// Reads `dir/config.json` and `dir/model.safetensors` and writes `dir/packed.blood.bin`.
+pub fn pack(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { BadModel, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let text = std.sys.Fs.read_text("$dir/config.json")?
+    let j = std.json.Cursor.new(text)
+    let q = j.field("quantization")?
+    if q.field("bits")?.as_u64()? != 4 || q.field("group_size")?.as_u64()? != 64 { fail BadModel { why: "needs 4-bit weights in groups of 64" } }
+    if j.str_or("model_type", "")? != "qwen3" || !j.bool_or("tie_word_embeddings", false)? { fail BadModel { why: "needs a Qwen3 model with tied embeddings" } }
+    let c = Config {
+        hidden: j.field("hidden_size")?.as_u64()?,
+        layers: j.field("num_hidden_layers")?.as_u64()?,
+        heads: j.field("num_attention_heads")?.as_u64()?,
+        kv_heads: j.field("num_key_value_heads")?.as_u64()?,
+        head_dim: j.field("head_dim")?.as_u64()?,
+        ffn: j.field("intermediate_size")?.as_u64()?,
+        vocab: j.field("vocab_size")?.as_u64()?,
+        theta: j.field("rope_theta")?.as_f64()?,
+        eps: j.field("rms_norm_eps")?.as_f64()?,
+    }
+    c.validate()?
+
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/model.safetensors"))?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let file: [u8] = map.view_of()
+    let head_len = std.bytes.load_u64_le(file, 0)
+    let data = 8 + head_len
+    let header = std.json.Cursor.new(file[8..data])
+
+    let ms = c.matrices()
+    let bases: Vec<u64> = []
+    let part = "$dir/packed.blood.bin.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let scratch = std.bytes.Bytes.with_capacity(1 << 20)
+    for i in 0..ms.len() {
+        let qs: Vec<Quant> = []
+        let order: Vec<Source> = []
+        if i == 0 {
+            qs.push(quant(header, data, "model.embed_tokens")?)
+            for r in 0..c.vocab { order.push(Source { m: 0, r }) }
+        } else {
+            let layer = "model.layers.${(i - 1) / 4}"
+            let names: Vec<str> = match (i - 1) % 4 {
+                0 => ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]
+                1 => ["self_attn.o_proj"]
+                2 => ["mlp.gate_proj", "mlp.up_proj"]
+                _ => ["mlp.down_proj"]
+            }
+            for n in names { qs.push(quant(header, data, "$layer.$n")?) }
+            order = row_order((i - 1) % 4, c)
+        }
+        let base: u64 = 255
+        for one in qs {
+            let e = lowest_exponent(file, one)
+            if e < base { base = e }
+        }
+        bases.push(base)
+        let m = ms[i]
+        let block = m.tiles * TILE
+        let chunk = std.num.min(64u64, m.blocks)
+        scratch.clear()
+        scratch.resize(chunk * block, 0)
+        let b: u64 = 0
+        while b < m.blocks {
+            let n = std.num.min(chunk, m.blocks - b)
+            for k in 0..n {
+                if !pack_block(file, qs, order[(b + k) * 8..(b + k + 1) * 8], m.tiles, base.to_u32(), mut scratch.slice_mut(k * block, (k + 1) * block)) {
+                    fail BadModel { why: "matrix $i has a group whose scale cannot be rebuilt exactly" }
+                }
+            }
+            write_at(fd, m.offset + b * block, scratch.view_range(0, n * block))?
+            b += n
+        }
+    }
+    let norms = std.bytes.Bytes.with_capacity(c.norm_floats() * 4)
+    for l in 0..c.layers {
+        put_floats(file, tensor(header, data, "model.layers.$l.input_layernorm.weight")?, mut norms)
+        put_floats(file, tensor(header, data, "model.layers.$l.post_attention_layernorm.weight")?, mut norms)
+        put_floats(file, tensor(header, data, "model.layers.$l.self_attn.q_norm.weight")?, mut norms)
+        put_floats(file, tensor(header, data, "model.layers.$l.self_attn.k_norm.weight")?, mut norms)
+    }
+    put_floats(file, tensor(header, data, "model.norm.weight")?, mut norms)
+    norms.resize(c.file_bytes() - c.norms_offset(), 0)
+    write_at(fd, c.norms_offset(), norms)?
+    write_at(fd, 0, encode_header(c, bases))?
+    std.sys.Fs.rename(part, "$dir/packed.blood.bin")?
+    std.sys.Stdio.eprintln("packed ${c.file_bytes() / 1000000} MB (checkpoint ${file.len() / 1000000} MB), every scale rebuilt exactly")
+}
+
+priv fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, at + done, bytes[done..])? }
+}

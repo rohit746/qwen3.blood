@@ -1,0 +1,483 @@
+/// The Metal source for every kernel, compiled when the engine starts.
+namespace engine
+
+priv const KERNELS: str = r#"// GPU kernels for the packed 4-bit format described in model.blood.
+//
+// Decode path: five passes per layer (qkv, attend, project, gate_up, down), each written for T
+// tokens at once so checking a few guessed tokens costs one read of the weights.
+// Prefill path: wide matrix passes that leave the last row blocks of each matrix to the CPU.
+#include <metal_stdlib>
+using namespace metal;
+
+#define UNROLL _Pragma("clang loop unroll(full)")
+constant uint TILE = 68;        // uint4s per tile: 64 of codes, 4 of group words
+constant uint HEAD = 128;       // size of one attention head
+
+struct Shape {
+  uint tiles, base;             // of the matrix being multiplied
+  uint pos, count;              // position of the first token; tokens in this pass
+  uint ctx, heads, kv_heads;    // cache capacity and head counts
+  uint vocab, slot, rows;       // rows: row stride of a prefill output
+  uint flag, seed;              // flag: score keeps the logits, add_norm adds y first
+  float theta, eps, heat;       // heat: sampling temperature, 0 for the best token
+};
+
+constant float MINUS_RECIP[16] = {0, -1.f, -1/2.f, -1/3.f, -1/4.f, -1/5.f, -1/6.f, -1/7.f, -1/8.f,
+  -1/9.f, -1/10.f, -1/11.f, -1/12.f, -1/13.f, -1/14.f, -1/15.f};
+
+// A group word back to its bias and scale, exactly as the checkpoint stored them.
+inline void group(ushort4 m, uint base, thread float4 &bias, thread float4 &scale) {
+  bias = as_type<float4>(((uint4(m & 0x7FF0u) << 12) + (base << 23)) | (uint4(m & 0x8000u) << 16));
+  uint4 k = uint4(m & 15u);
+  uint4 s = as_type<uint4>(bias * float4(MINUS_RECIP[k.x], MINUS_RECIP[k.y], MINUS_RECIP[k.z], MINUS_RECIP[k.w]));
+  scale = as_type<float4>((s + 0x7FFFu + ((s >> 16) & 1u)) & 0xFFFF0000u);
+}
+
+// Sum of (1 + code/16) * x over eight codes. Each code goes straight into the mantissa of a half,
+// two per operation, which avoids integer-to-float conversions; the caller removes the 1.
+inline float dot8(uint q, float4 a, float4 b) {
+  const half2 h0 = as_type<half2>(((q << 6) & 0x03C003C0u) | 0x3C003C00u);
+  const half2 h1 = as_type<half2>(((q << 2) & 0x03C003C0u) | 0x3C003C00u);
+  const half2 h2 = as_type<half2>(((q >> 2) & 0x03C003C0u) | 0x3C003C00u);
+  const half2 h3 = as_type<half2>(((q >> 6) & 0x03C003C0u) | 0x3C003C00u);
+  return fma(float(h0.x), a.x, fma(float(h1.x), a.y, fma(float(h2.x), a.z, fma(float(h3.x), a.w,
+         fma(float(h0.y), b.x, fma(float(h1.y), b.y, fma(float(h2.y), b.z, float(h3.y) * b.w)))))));
+}
+inline float4 dot8(uint4 q, float4 a, float4 b) { return float4(dot8(q.x, a, b), dot8(q.y, a, b), dot8(q.z, a, b), dot8(q.w, a, b)); }
+
+// Multiplies R * 4 rows of a row block, from row `first * 4`, by T vectors on one simdgroup. Each
+// lane covers 8 columns per tile. Every lane gets the results. `square[t]` is the raw input's sum
+// of squares. The arithmetic for a vector is the same for every T and R, operation by operation,
+// so a token checked in a batch gets the very bits it would get alone.
+template <uint T, uint R, bool NORM>
+inline void multiply(device const uint4 *w, constant Shape &s, device const float *x, device const float *norm,
+                     uint first, uint lane, thread float4 (&y)[T][R], thread float (&square)[T]) {
+  const uint cols = s.tiles * 256, g = lane >> 3;
+  UNROLL for (uint t = 0; t < T; t++) { square[t] = 0; UNROLL for (uint r = 0; r < R; r++) y[t][r] = 0; }
+  for (uint c = 0; c < s.tiles; c++, w += TILE) {
+    uint4 q[R]; float4 bias[R], scale[R];
+    UNROLL for (uint r = 0; r < R; r++) {
+      q[r] = w[lane * 2 + first + r];
+      group(((device const ushort4 *)(w + 64))[g * 2 + first + r], s.base, bias[r], scale[r]);
+      scale[r] *= 16.f; bias[r] -= scale[r];
+    }
+    const uint at = c * 256 + lane * 8;
+    float4 na = 1, nb = 1;
+    if (NORM) { device const float4 *n = (device const float4 *)(norm + at); na = n[0]; nb = n[1]; }
+    UNROLL for (uint t = 0; t < T; t++) {
+      device const float4 *xp = (device const float4 *)(x + t * cols + at);
+      float4 a = xp[0], b = xp[1];
+      if (NORM) {
+        square[t] = fma(a.x, a.x, fma(a.y, a.y, fma(a.z, a.z, fma(a.w, a.w, fma(b.x, b.x, fma(b.y, b.y, fma(b.z, b.z, fma(b.w, b.w, square[t]))))))));
+        a *= na; b *= nb;
+      }
+      const float4 pairs = a + b;
+      const float sum = (pairs.x + pairs.y) + (pairs.z + pairs.w);
+      UNROLL for (uint r = 0; r < R; r++) y[t][r] = fma(scale[r], dot8(q[r], a, b), fma(bias[r], float4(sum), y[t][r]));
+    }
+  }
+  UNROLL for (uint t = 0; t < T; t++) {
+    UNROLL for (uint r = 0; r < R; r++) y[t][r] = simd_sum(y[t][r]);
+    if (NORM) square[t] = simd_sum(square[t]);
+  }
+}
+// One simdgroup per row block for a single token; two sharing it for more, to stay in registers.
+#define SIMDS(T) ((T) == 1 ? 1 : 2)
+#define VECS(T) (3 - SIMDS(T))
+
+// ---- decode ------------------------------------------------------------------------------------
+
+// Token ids to embeddings.
+kernel void embed(device const uint *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const uint *token [[buffer(2)]],
+                  device float *h [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+  const uint id = token[at.y], col = at.x, k = id & 7;
+  device const uint *tile = w + (ulong)((id >> 3) * s.tiles + (col >> 8)) * (TILE * 4);
+  const uint lane = (col >> 3) & 31, code = (tile[lane * 8 + k] >> ((col & 7) * 4)) & 15;
+  float4 b, c;
+  group(ushort4(((device const ushort *)(tile + 256))[(lane >> 3) * 8 + k]), s.base, b, c);
+  h[at.y * s.tiles * 256 + col] = b.x + c.x * float(code);
+}
+
+inline float2 rope(float2 v, uint i, uint pos, float theta) {
+  const float angle = float(pos) * exp2(-log2(theta) * float(i) / float(HEAD / 2));
+  const float c = cos(angle), n = sin(angle);
+  return float2(v.x * c - v.y * n, v.x * n + v.y * c);
+}
+
+// Input norm, Q, K and V, their norms and rotary positions, and the cache write. One threadgroup
+// per head.
+template <uint T>
+kernel void qkv(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const float *h [[buffer(2)]],
+                device const float *norm [[buffer(3)]], device const float *head_norm [[buffer(4)]], device float *q [[buffer(5)]],
+                device half *kc [[buffer(6)]], device half *vc [[buffer(7)]], threadgroup float *mem [[threadgroup(0)]],
+                uint head [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                uint lane [[thread_index_in_simdgroup]], uint i [[thread_index_in_threadgroup]]) {
+  float4 y[T][VECS(T)]; float square[T];
+  multiply<T, VECS(T), true>(w + (ulong)(head * 16 + sg / SIMDS(T)) * s.tiles * TILE, s, h, norm, sg % SIMDS(T), lane, y, square);
+  UNROLL for (uint t = 0; t < T; t++) if (lane < VECS(T)) ((threadgroup float4 *)(mem + t * HEAD))[sg * VECS(T) + lane] = y[t][lane];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg >= 4) return;
+  const bool is_q = head < s.heads, is_v = head >= s.heads + s.kv_heads;
+  if (is_v) {
+    device half *v = vc + (ulong)(head - s.heads - s.kv_heads) * s.ctx * HEAD;
+    UNROLL for (uint t = 0; t < T; t++) {
+      const float r = rsqrt(square[t] / float(s.tiles * 256) + s.eps);
+      v[(s.pos + t) * HEAD + i] = half(mem[t * HEAD + i] * r);
+    }
+    return;
+  }
+  if (sg >= 2) return;
+  head_norm += is_q ? 0 : HEAD;
+  // Two simdgroups of 32 pairs each; both read the whole head to get its norm.
+  UNROLL for (uint t = 0; t < T; t++) {
+    threadgroup const float *m = mem + t * HEAD;
+    const uint j = i ^ 32;
+    const float r = rsqrt(simd_sum(m[i] * m[i] + m[i + 64] * m[i + 64] + m[j] * m[j] + m[j + 64] * m[j + 64]) / float(HEAD) + s.eps);
+    float2 v = float2(m[i] * head_norm[i], m[i + 64] * head_norm[i + 64]) * r;
+    v = rope(v, i, s.pos + t, s.theta);
+    if (is_q) {
+      device float *o = q + (t * s.heads + head) * HEAD;
+      o[i] = v.x; o[i + 64] = v.y;
+    } else {
+      device half *o = kc + ((ulong)(head - s.heads) * s.ctx + s.pos + t) * HEAD;
+      o[i] = half(v.x); o[i + 64] = half(v.y);
+    }
+  }
+}
+
+// Attention for two query heads that share one key head, and up to two consecutive tokens. Each
+// simdgroup folds every SIMDS-th key into a running softmax; the threadgroup then merges them.
+constant uint ATTEND_SIMDS = 16;
+template <uint T>
+kernel void attend(constant Shape &s [[buffer(1)]], device const float *q [[buffer(5)]], device const half *kc [[buffer(6)]],
+                   device const half *vc [[buffer(7)]], device float *out [[buffer(8)]], threadgroup float4 *mem [[threadgroup(0)]],
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+  const uint token = tg.y * T;
+  if (token >= s.count) return;
+  device const half4 *k = (device const half4 *)(kc + (ulong)tg.x * s.ctx * HEAD) + lane;
+  device const half4 *v = (device const half4 *)(vc + (ulong)tg.x * s.ctx * HEAD) + lane;
+  float4 query[2 * T], sum[2 * T]; float top[2 * T], total[2 * T];
+  UNROLL for (uint j = 0; j < 2 * T; j++) {
+    query[j] = ((device const float4 *)(q + ((token + j / 2) * s.heads + tg.x * 2 + (j & 1)) * HEAD))[lane] * rsqrt(float(HEAD));
+    sum[j] = 0; top[j] = -INFINITY; total[j] = 0;
+  }
+  const uint last = s.pos + token + T;
+  for (uint i = sg; i < last; i += ATTEND_SIMDS) {
+    const float4 key = float4(k[i * 32]), value = float4(v[i * 32]);
+    UNROLL for (uint j = 0; j < 2 * T; j++) {
+      if (T > 1 && i > s.pos + token + j / 2) continue;
+      const float score = simd_sum(dot(query[j], key));
+      const float high = max(top[j], score), fade = fast::exp(top[j] - high), e = fast::exp(score - high);
+      top[j] = high; total[j] = total[j] * fade + e; sum[j] = sum[j] * fade + e * value;
+    }
+  }
+  // Merge: scores first, then weighted sums.
+  UNROLL for (uint j = 0; j < 2 * T; j++) {
+    threadgroup float2 *heads = (threadgroup float2 *)mem + j * ATTEND_SIMDS;
+    if (lane == 0) heads[sg] = float2(top[j], total[j]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float2 mine = lane < ATTEND_SIMDS ? heads[lane] : float2(-INFINITY, 0);
+    const float high = simd_max(mine.x);
+    const float all = simd_sum(mine.x == -INFINITY ? 0.f : mine.y * fast::exp(mine.x - high));
+    const float4 part = top[j] == -INFINITY ? float4(0) : sum[j] * (fast::exp(top[j] - high) / all);
+    threadgroup float4 *parts = mem + 4 * ATTEND_SIMDS;
+    parts[lane * ATTEND_SIMDS + sg] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+      float4 r = 0;
+      for (uint g = 0; g < ATTEND_SIMDS; g++) r += parts[lane * ATTEND_SIMDS + g];
+      ((device float4 *)(out + (token + j / 2) * s.heads * HEAD + (tg.x * 2 + (j & 1)) * HEAD))[lane] = r;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// h += W x, for the attention output and the MLP down projection.
+template <uint T>
+kernel void project(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device float *h [[buffer(2)]],
+                    device const float *x [[buffer(8)]], uint block [[threadgroup_position_in_grid]],
+                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  float4 y[T][VECS(T)]; float square[T];
+  multiply<T, VECS(T), false>(w + (ulong)block * s.tiles * TILE, s, x, nullptr, sg, lane, y, square);
+  if (lane >= VECS(T)) return;
+  UNROLL for (uint t = 0; t < T; t++) ((device float4 *)(h + t * s.rows))[block * 2 + sg + lane] += y[t][lane];
+}
+
+inline float4 silu(float4 x) { return x / (1.f + exp(-x)); }
+
+// Post-attention norm, gate and up projections, and their product. A row block holds four gate
+// rows, then the four matching up rows.
+template <uint T>
+kernel void gate_up(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const float *h [[buffer(2)]],
+                    device const float *norm [[buffer(3)]], device float *mid [[buffer(8)]], threadgroup float4 *mem [[threadgroup(0)]],
+                    uint block [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  float4 y[T][VECS(T)]; float square[T];
+  multiply<T, VECS(T), true>(w + (ulong)block * s.tiles * TILE, s, h, norm, sg, lane, y, square);
+  if (T > 1) {
+    if (lane == 0 && sg == 1) { UNROLL for (uint t = 0; t < T; t++) mem[t] = y[t][0]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lane || sg) return;
+  UNROLL for (uint t = 0; t < T; t++) {
+    const float r = rsqrt(square[t] / float(s.tiles * 256) + s.eps);
+    const float4 up = T > 1 ? mem[t] : y[t][VECS(T) - 1];
+    ((device float4 *)(mid + t * s.rows))[block] = silu(y[t][0] * r) * (up * r);
+  }
+}
+
+// Final norm and vocabulary scores. The best token of the whole vocabulary is kept with a 64-bit
+// atomic maximum: score in the high word, then the lowest token id.
+constant uint SCORE_SIMDS = 8;
+// Gumbel noise for one token id at one position. The best of score / heat + noise is an exact draw
+// at that temperature, and it depends only on the seed, so a checked guess and a plain pass agree.
+inline float noise(uint seed, uint pos, uint id) {
+  uint h = (seed ^ (pos * 0x9E3779B9u)) + id * 0x85EBCA6Bu;
+  h = (h ^ (h >> 16)) * 0x7FEB352Du; h = (h ^ (h >> 15)) * 0x846CA68Bu; h ^= h >> 16;
+  return -log(-log((float(h >> 9) + 0.5f) * 0x1p-23f));
+}
+template <uint T>
+kernel void score(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const float *h [[buffer(2)]],
+                  device const float *norm [[buffer(3)]], device atomic_ulong *best [[buffer(4)]], device float *logits [[buffer(5)]],
+                  threadgroup ulong *mem [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]],
+                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint i [[thread_index_in_threadgroup]]) {
+  const uint fours = (tg * SCORE_SIMDS + sg) * VECS(T);   // first group of four rows
+  float4 y[T][VECS(T)]; float square[T];
+  multiply<T, VECS(T), true>(w + (ulong)(fours / 2) * s.tiles * TILE, s, h, norm, fours % 2, lane, y, square);
+  UNROLL for (uint t = 0; t < T; t++) {
+    const float r = rsqrt(square[t] / float(s.tiles * 256) + s.eps);
+    ulong top = 0;
+    UNROLL for (uint v = 0; v < VECS(T); v++) {
+      float4 z = y[t][v] * r;
+      if (s.flag && lane == 0) ((device float4 *)(logits + t * s.vocab))[fours + v] = z;
+      if (s.heat > 0) { UNROLL for (uint j = 0; j < 4; j++) z[j] = z[j] / s.heat + noise(s.seed, s.pos + t, (fours + v) * 4 + j); }
+      const uint4 bits = as_type<uint4>(z), order = select(bits | 0x80000000u, ~bits, bits >> 31 != 0);
+      UNROLL for (uint j = 0; j < 4; j++) top = max(top, ((ulong)order[j] << 32) | (0xFFFFFFFFu - ((fours + v) * 4 + j)));
+    }
+    if (lane == 0) mem[t * SCORE_SIMDS + sg] = top;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (i) return;
+  UNROLL for (uint t = 0; t < T; t++) {
+    ulong top = 0;
+    for (uint g = 0; g < SCORE_SIMDS; g++) top = max(top, mem[t * SCORE_SIMDS + g]);
+    atomic_max_explicit(best + s.slot * 8 + t, top, memory_order_relaxed);
+  }
+}
+
+// Turns the winners into token ids for the next pass and the CPU, and clears a slot used later.
+kernel void choose(constant Shape &s [[buffer(1)]], device ulong *best [[buffer(4)]], device uint *token [[buffer(2)]], uint t [[thread_position_in_grid]]) {
+  if (t < s.count) token[t] = 0xFFFFFFFFu - uint(best[s.slot * 8 + t]);
+  best[((s.slot + 8) & 15) * 8 + t] = 0;
+}
+
+#define DECODE(T) \
+  template [[host_name("qkv" #T)]] kernel void qkv<T>(device const uint4 *, constant Shape &, device const float *, device const float *, device const float *, device float *, device half *, device half *, threadgroup float *, uint, uint, uint, uint); \
+  template [[host_name("project" #T)]] kernel void project<T>(device const uint4 *, constant Shape &, device float *, device const float *, uint, uint, uint); \
+  template [[host_name("gate_up" #T)]] kernel void gate_up<T>(device const uint4 *, constant Shape &, device const float *, device const float *, device float *, threadgroup float4 *, uint, uint, uint); \
+  template [[host_name("score" #T)]] kernel void score<T>(device const uint4 *, constant Shape &, device const float *, device const float *, device atomic_ulong *, device float *, threadgroup ulong *, uint, uint, uint, uint);
+DECODE(1)
+DECODE(2)
+DECODE(4)
+DECODE(8)
+#define ATTEND(T) template [[host_name("attend" #T)]] kernel void attend<T>(constant Shape &, device const float *, device const half *, device const half *, device float *, threadgroup float4 *, uint2, uint, uint);
+ATTEND(1)
+ATTEND(2)
+
+// ---- prefill -----------------------------------------------------------------------------------
+
+typedef simdgroup_matrix<half, 8, 8> half8x8;
+
+// Unpacks one tile (8 rows by 256 columns) to half floats.
+inline void unpack(device const uint4 *tile, uint base, uint lane, threadgroup half *out) {
+  device const ushort4 *m = (device const ushort4 *)(tile + 64);
+  UNROLL for (uint g = 0; g < 2; g++) {
+    float4 b, k;
+    group(m[(lane >> 3) * 2 + g], base, b, k);
+    const uint4 q = tile[lane * 2 + g];
+    UNROLL for (uint r = 0; r < 4; r++) {
+      const half hb = half(b[r]), hk = half(k[r]);
+      const uchar4 lo = as_type<uchar4>(q[r] & 0x0F0F0F0Fu), hi = as_type<uchar4>((q[r] >> 4) & 0x0F0F0F0Fu);
+      threadgroup half4 *o = (threadgroup half4 *)(out + (g * 4 + r) * 256 + lane * 8);
+      o[0] = fma(half4(half(lo.x), half(hi.x), half(lo.y), half(hi.y)), hk, hb);
+      o[1] = fma(half4(half(lo.z), half(hi.z), half(lo.w), half(hi.w)), hk, hb);
+    }
+  }
+}
+
+// Y = X W^T for many tokens: RB row blocks by SG * 32 tokens per threadgroup. The simdgroups unpack
+// the weights together, one row block each, then each multiplies all of them by its own 32 tokens.
+// Products are half precision; sums move to float after every tile.
+template <uint RB, uint SG>
+kernel void wide(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const half *x [[buffer(2)]],
+                 device float *y [[buffer(3)]], threadgroup half *mem [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint block = tg.x * RB, token = (tg.y * SG + sg) * 32, cols = s.tiles * 256;
+  const bool busy = token < s.count;
+  half8x8 part[RB][4]; float2 sum[RB][4];
+  UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) { part[r][t] = half8x8(0.h); sum[r][t] = 0; } }
+  device const uint4 *tile = w + (ulong)(block + sg) * s.tiles * TILE;
+  for (uint c = 0; c < s.tiles; c++, tile += TILE) {
+    unpack(tile, s.base, lane, mem + sg * 8 * 256);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (busy) {
+      device const half *xc = x + (ulong)token * cols + c * 256;
+      for (uint j = 0; j < 256; j += 8) {
+        half8x8 a[RB], b[4];
+        UNROLL for (uint r = 0; r < RB; r++) simdgroup_load(a[r], mem + r * 8 * 256 + j, 256, ulong2(0), true);
+        UNROLL for (uint t = 0; t < 4; t++) simdgroup_load(b[t], xc + t * 8 * cols + j, cols);
+        UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) simdgroup_multiply_accumulate(part[r][t], b[t], a[r], part[r][t]); }
+      }
+      UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) {
+        sum[r][t] += float2(reinterpret_cast<thread half2 &>(part[r][t])); part[r][t] = half8x8(0.h); } }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (!busy) return;
+  threadgroup float *f = (threadgroup float *)mem + sg * 64;
+  UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) {
+    simdgroup_store(reinterpret_cast<thread simdgroup_matrix<float, 8, 8> &>(sum[r][t]), f, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8) UNROLL for (uint j = 0; j < 8; j++) y[(ulong)(token + t * 8 + lane) * s.rows + (block + r) * 8 + j] = f[lane * 8 + j];
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  } }
+}
+template [[host_name("wide")]] kernel void wide<4, 4>(device const uint4 *, constant Shape &, device const half *, device float *, threadgroup half *, uint2, uint, uint);
+template [[host_name("narrow")]] kernel void wide<1, 1>(device const uint4 *, constant Shape &, device const half *, device float *, threadgroup half *, uint2, uint, uint);
+
+// Prefill attention: one head by 32 queries per threadgroup, eight queries per simdgroup, folding
+// 32 keys at a time into a running softmax. The simdgroups fetch each block of keys and values
+// together. Scores and sums are float.
+typedef simdgroup_matrix<float, 8, 8> float8x8g;
+inline float8x8g wider(half8x8 m) { float2 v = float2(reinterpret_cast<thread half2 &>(m)); return reinterpret_cast<thread float8x8g &>(v); }
+kernel void attend_many(constant Shape &s [[buffer(1)]], device const float *q [[buffer(5)]], device const half *kc [[buffer(6)]],
+                        device const half *vc [[buffer(7)]], device half *out [[buffer(8)]], threadgroup float *shared [[threadgroup(0)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint token = tg.y * 32 + sg * 8;
+  if (tg.y * 32 >= s.count) return;
+  const bool busy = token < s.count;
+  threadgroup float *mem = shared + 4096 + sg * 320, *diagonal = mem + 256;
+  threadgroup half *keys = (threadgroup half *)shared, *values = keys + 4096;
+  q += (token * s.heads + tg.x) * HEAD;
+  kc += (ulong)(tg.x / 2) * s.ctx * HEAD; vc += (ulong)(tg.x / 2) * s.ctx * HEAD;
+  float8x8g query[16], sum[16];
+  UNROLL for (uint j = 0; j < 16; j++) { simdgroup_load(query[j], q + j * 8, s.heads * HEAD); sum[j] = float8x8g(0.f); }
+  float top[8], total[8];
+  UNROLL for (uint r = 0; r < 8; r++) { top[r] = -INFINITY; total[r] = 0; }
+  const uint last = s.pos + min(tg.y * 32 + 32, s.count);
+  const float unit = rsqrt(float(HEAD));
+  for (uint at = 0; at < last; at += 32) {
+    UNROLL for (uint i = 0; i < 8; i++) {   // this simdgroup's eight keys and values
+      const uint o = (sg * 8 + i) * 32 + lane;
+      ((threadgroup half4 *)keys)[o] = ((device const half4 *)(kc + at * HEAD))[o];
+      ((threadgroup half4 *)values)[o] = ((device const half4 *)(vc + at * HEAD))[o];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Idle simdgroups must reach the same barrier below, not one of their own, or they would
+    // overwrite the shared keys early.
+    if (busy && at < s.pos + token + 8) {
+      float8x8g score[4];
+      UNROLL for (uint b = 0; b < 4; b++) score[b] = float8x8g(0.f);
+      UNROLL for (uint j = 0; j < 16; j++) { UNROLL for (uint b = 0; b < 4; b++) {
+        half8x8 key; simdgroup_load(key, keys + b * 8 * HEAD + j * 8, HEAD, ulong2(0), true);
+        simdgroup_multiply_accumulate(score[b], query[j], wider(key), score[b]);
+      } }
+      UNROLL for (uint b = 0; b < 4; b++) simdgroup_store(score[b], mem + b * 8, 32);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      bool moved = false; float fade[8];
+      UNROLL for (uint r = 0; r < 8; r++) {
+        // Rows past the last token hold leftovers. They must stay finite: the block operations
+        // below touch all eight rows, and zero times infinity would spoil the real ones.
+        const bool seen = token + r < s.count && at + lane <= s.pos + token + r;
+        const float v = seen ? mem[r * 32 + lane] * unit : -INFINITY;
+        const float high = max(top[r], simd_max(v));
+        fade[r] = top[r] == high ? 1.f : exp(top[r] - high);
+        const float e = seen ? exp(v - high) : 0.f;
+        total[r] = total[r] * fade[r] + simd_sum(e);
+        moved |= fade[r] != 1.f; top[r] = high; mem[r * 32 + lane] = e;
+      }
+      if (moved) {
+        for (uint k = lane; k < 64; k += 32) diagonal[k] = (k >> 3) == (k & 7) ? fade[k & 7] : 0.f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float8x8g d; simdgroup_load(d, diagonal, 8);
+        UNROLL for (uint j = 0; j < 16; j++) sum[j] = d * sum[j];
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      UNROLL for (uint b = 0; b < 4; b++) {
+        float8x8g e; simdgroup_load(e, mem + b * 8, 32);
+        UNROLL for (uint j = 0; j < 16; j++) {
+          half8x8 value; simdgroup_load(value, values + b * 8 * HEAD + j * 8, HEAD);
+          simdgroup_multiply_accumulate(sum[j], e, wider(value), sum[j]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (!busy) return;
+  UNROLL for (uint j = 0; j < 16; j++) {
+    simdgroup_store(sum[j], mem, 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8 && token + lane < s.count) {
+      device half4 *o = (device half4 *)(out + ((token + lane) * s.heads + tg.x) * HEAD + j * 8);
+      const float r = 1.f / total[lane];
+      o[0] = half4(((threadgroup float4 *)(mem + lane * 8))[0] * r); o[1] = half4(((threadgroup float4 *)(mem + lane * 8))[1] * r);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// h += y (when flagged), then the layer norm of h in half for the GPU and float for the CPU.
+kernel void add_norm(constant Shape &s [[buffer(1)]], device float *h [[buffer(2)]], device const float *norm [[buffer(3)]],
+                     device const float *y [[buffer(4)]], device half *x [[buffer(5)]], device float *xf [[buffer(6)]],
+                     uint token [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+  const uint cols = s.tiles * 256;
+  device float4 *row = (device float4 *)(h + token * cols);
+  float square = 0;
+  if (s.flag) for (uint c = i; c < cols / 4; c += 32) row[c] += ((device const float4 *)(y + token * cols))[c];
+  for (uint c = i; c < cols / 4; c += 32) square += dot(row[c], row[c]);
+  const float r = rsqrt(simd_sum(square) / float(cols) + s.eps);
+  for (uint c = i; c < cols / 4; c += 32) {
+    const float4 v = row[c] * ((device const float4 *)norm)[c] * r;
+    ((device half4 *)(x + token * cols))[c] = half4(v);
+    ((device float4 *)(xf + token * cols))[c] = v;
+  }
+}
+
+// h += y alone, after the last matrix of the last layer in a chunk.
+kernel void add(device float4 *h [[buffer(2)]], device const float4 *y [[buffer(4)]], uint i [[thread_position_in_grid]]) { h[i] += y[i]; }
+
+// Splits a prefill QKV output into heads: norms, rotary positions, cache writes.
+kernel void split_heads(constant Shape &s [[buffer(1)]], device const float *y [[buffer(3)]], device const float *head_norm [[buffer(4)]],
+                        device float *q [[buffer(5)]], device half *kc [[buffer(6)]], device half *vc [[buffer(7)]],
+                        uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint head = tg.x, token = tg.y;
+  device const float *m = y + ((ulong)token * s.rows) + head * HEAD;
+  const uint i = lane * 2, pos = s.pos + token;
+  const float2 a = ((device const float2 *)m)[lane], b = ((device const float2 *)(m + 64))[lane];
+  if (head >= s.heads + s.kv_heads) {
+    device half *o = vc + ((ulong)(head - s.heads - s.kv_heads) * s.ctx + pos) * HEAD + i;
+    o[0] = half(a.x); o[1] = half(a.y); o[64] = half(b.x); o[65] = half(b.y);
+    return;
+  }
+  const float r = rsqrt(simd_sum(dot(a, a) + dot(b, b)) / float(HEAD) + s.eps);
+  device const float *n = head_norm + (head < s.heads ? 0 : HEAD) + i;
+  const float2 u = rope(float2(a.x * n[0], b.x * n[64]) * r, i, pos, s.theta), v = rope(float2(a.y * n[1], b.y * n[65]) * r, i + 1, pos, s.theta);
+  if (head < s.heads) {
+    device float *o = q + ((ulong)token * s.heads + head) * HEAD + i;
+    o[0] = u.x; o[1] = v.x; o[64] = u.y; o[65] = v.y;
+  } else {
+    device half *o = kc + ((ulong)(head - s.heads) * s.ctx + pos) * HEAD + i;
+    o[0] = half(u.x); o[1] = half(v.x); o[64] = half(u.y); o[65] = half(v.y);
+  }
+}
+
+// silu(gate) * up from a prefill gate+up output, in half for the GPU and float for the CPU.
+kernel void activate(constant Shape &s [[buffer(1)]], device const float4 *y [[buffer(3)]], device half4 *x [[buffer(5)]],
+                     device float4 *xf [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+  const float4 v = silu(y[i * 2]) * y[i * 2 + 1];
+  x[i] = half4(v); xf[i] = v;
+}
+
+// Widens the half attention output for the CPU's share of the projection.
+kernel void widen(device const half4 *x [[buffer(5)]], device float4 *xf [[buffer(6)]], uint i [[thread_position_in_grid]]) { xf[i] = float4(x[i]); }
+"#
