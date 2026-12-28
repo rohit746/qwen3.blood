@@ -72,6 +72,8 @@ pub extern service Mtl {
     @objc("dispatchThreadgroups:threadsPerThreadgroup:") fn dispatch(e: Obj, move groups: Size, move threads: Size)
     @objc("memoryBarrierWithScope:") fn barrier(e: Obj, scope: u64)
     @objc("endEncoding") fn end_encoding(e: Obj)
+    @objc("blitCommandEncoder") fn copy_encoder(cb: Obj) -> Obj
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:") fn copy(e: Obj, from: Obj, from_at: u64, to: Obj, to_at: u64, bytes: u64)
     @objc("encodeSignalEvent:value:") fn signal(cb: Obj, event: Obj, value: u64)
     @objc("encodeWaitForEvent:value:") fn wait_for(cb: Obj, event: Obj, value: u64)
     @objc("signaledValue") fn event_value(event: Obj) -> u64

@@ -18,10 +18,12 @@ const USAGE: str = """
     --max N        most new tokens per answer (2048)
     --ctx N        tokens the conversation can hold (8192)
     --think        let the model reason first
-    --no-guess     never check guessed tokens in batches; the output is the same either way
+    --no-guess     never guess tokens ahead
+    --exact        guess ahead by 8 tokens at most, so that guessing cannot change a single bit
     --share S      part of prompt work given to the CPU (0.33)
     --host ADDR    with serve: the address to listen on (127.0.0.1)
     --port N       with serve: the port to listen on, 0 for any (8080)
+    --keep MB      with serve: memory for conversations that take turns (1024)
     --logits FILE  with ids: save the scores after the prompt as f32
     """
 
@@ -37,10 +39,13 @@ priv struct Args {
     ctx: u64 = 8192
     think: bool = false
     guess: bool = true
+    exact: bool = false
     share: Option<f64> = .None
     logits: Option<str> = .None
     host: str = "127.0.0.1"
     port: u16 = 8080
+    /// Megabytes.
+    keep: u64 = 1024
 }
 
 /// The server cannot use the network.
@@ -63,6 +68,7 @@ priv fn parse_args(args: [str]) -> Args fails { Usage } {
         }
         if name == "--think" { a.think = true; continue }
         if name == "--no-guess" { a.guess = false; continue }
+        if name == "--exact" { a.exact = true; continue }
         if i >= args.len() { fail Usage { why: "$name needs a value" } }
         let v = args[i]
         i += 1
@@ -77,6 +83,10 @@ priv fn parse_args(args: [str]) -> Args fails { Usage } {
             let n = std.num.parse_u64(v) catch { _ => fail bad }
             if n > 65535 { fail bad }
             a.port = n.to_u16()
+        }
+        else if name == "--keep" {
+            a.keep = std.num.parse_u64(v) catch { _ => fail bad }
+            if a.keep > 1 << 20 { fail bad }
         }
         else if name == "--logits" { a.logits = .Some(v.clone()) }
         else { fail Usage { why: "unknown option $name" } }
@@ -133,7 +143,7 @@ priv fn answer(mut g: Engine, mut guesser: Guesser, t: Tokenizer, a: Args, text:
     guesser.push(last)
     let p = Printer { held: std.bytes.Bytes.new() }
     let new: u64 = 0
-    let s = Stream.new(last, a.max - 1, a.guess)
+    let s = Stream.new(last, a.max - 1, a.guess, a.exact)
     while !ends(last) {
         p.show(t.text(last))?
         new += 1
@@ -154,6 +164,10 @@ priv fn chat(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
+    try { g.warm_up()? } catch {
+        ContextFull { .. } => {}
+        _ => ?
+    }
     let t = Tokenizer.open(dir)?
     let guesser = Guesser.new()
     std.sys.Stdio.eprintln("Type a message and press Return. An empty line starts over; Control-D ends.")
@@ -206,10 +220,11 @@ priv fn serve_chat(a: Args) needs { Device, std.tasks.Tasks, Sockets, std.sys.Cl
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
+    g.warm_up()?
     let name = std.path.file_name(dir) ?? "qwen3"
     let t = Tokenizer.open(dir)?
     try {
-        serve(mut g, t, ServeOptions { addr, name, heat: a.heat, seed: a.seed, max: a.max, think: a.think, guess: a.guess })?
+        serve(mut g, t, ServeOptions { addr, name, heat: a.heat, seed: a.seed, max: a.max, think: a.think, guess: a.guess, exact: a.exact, room: a.keep << 20 })?
     } catch {
         std.sys.IoError { kind, .. } => fail Offline { why: "cannot serve on $addr: $kind" }
         _ => ?
@@ -233,7 +248,7 @@ priv fn ids(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs 
     if a.logits is .Some(path) { std.sys.Fs.write(path, g.last_logits())? }
     guesser.push(first)
     let text = "$first"
-    let s = Stream.new(first, if limit > 0 { limit - 1 } else { 0 }, a.guess)
+    let s = Stream.new(first, if limit > 0 { limit - 1 } else { 0 }, a.guess, a.exact)
     let new: u64 = 0
     while g.next(mut s, mut guesser)? is .Some(id) {
         text.push(" $id")
@@ -280,7 +295,7 @@ priv fn bench(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.F
         let t0 = std.perf.now_ns()
         let first = g.prefill(prompt, false)?
         let t1 = std.perf.now_ns()
-        let s = Stream.new(first, nd, false)
+        let s = Stream.new(first, nd, false, false)
         while g.next(mut s, mut guesser)?.is_some() {}
         let t2 = std.perf.now_ns()
         // The first round wakes the GPU up and is not counted.

@@ -6,9 +6,16 @@ namespace engine
 /// Longest run of tokens looked up in the index.
 const LONGEST: u64 = 4
 /// Match lengths told apart when judging how reliable a guess is.
-const GRADES: u64 = 16
-/// Time of a decode pass over each of `WIDTHS`, relative to the first.
-const PASS_COST: [f64; 4] = [1.0, 1.15, 1.95, 3.6]
+const GRADES: u64 = 32
+/// Time of a pass over each of `WIDTHS`, relative to the first.
+const PASS_COST: [f64; 8] = [1.0, 1.2, 1.9, 3.5, 3.7, 5.9, 9.9, 18.9]
+/// When a match at least this long breaks off, the text was probably edited there and goes on after it.
+const LONG: u64 = 8
+/// How many tokens to look for the place where it goes on, both in the new text and in the old.
+const REACH: u64 = 8
+/// Matches are trusted this much when one token was replaced, and when a token after the break fits.
+const REPLACED: u64 = 3
+const REJOINED: u64 = 6
 
 pub struct Guesser {
     history: Vec<u32>
@@ -18,11 +25,17 @@ pub struct Guesser {
     at: u64
     matched: u64
     /// How often the token after a match of each length was the right one, learned as text goes by.
-    rates: [f64; 16]
+    rates: [f64; 32]
+    /// Where in the earlier text a long match broke off, and how many tokens have come since.
+    broken: Option<u64>
+    since: u64
 }
 
 pub fn Guesser.new() -> Guesser {
-    Guesser { history: [], index: Map.new(), at: 0, matched: 0, rates: [0.0, 0.1, 0.25, 0.4, 0.6, 0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8] }
+    let rates: [f64; 32] = [0.97; 32]
+    let short = [0.0f64, 0.1, 0.25, 0.4, 0.6, 0.7, 0.75, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8]
+    for i in 0..short.len() { rates[i] = short[i] }
+    Guesser { history: [], index: Map.new(), at: 0, matched: 0, rates, broken: .None, since: 0 }
 }
 
 priv fn grade(matched: u64) -> u64 { std.num.min(matched, GRADES - 1) }
@@ -40,6 +53,7 @@ priv fn Guesser.tail(g: Guesser, n: u64) -> u64 {
 /// Takes the next token of the text into account.
 pub fn Guesser.push(mut g: Guesser, token: u32) {
     let hit = g.matched > 0 && g.history[g.at] == token
+    let (was, from) = (g.matched, g.at)
     if g.matched > 0 {
         let k = grade(g.matched)
         g.rates[k] += ((if hit { 1.0 } else { 0.0 }) - g.rates[k]) / 16.0
@@ -59,17 +73,43 @@ pub fn Guesser.push(mut g: Guesser, token: u32) {
         g.index.insert(key, g.history.len())
         n -= 1
     }
+    if hit { g.broken = .None }
+    else {
+        if was >= LONG { g.broken = .Some(from); g.since = 0 }
+        if g.broken is .Some(old) { g.rejoin(old, token) }
+    }
+}
+
+/// Finds where a long match that broke off at `old` goes on, now that `token` has come instead of the
+/// text there, or after it.
+priv fn Guesser.rejoin(mut g: Guesser, old: u64, token: u32) {
+    let end = g.history.len()
+    if g.since == 0 {
+        if g.matched < REPLACED && old + 1 < end { g.at = old + 1; g.matched = REPLACED }
+    } else if g.matched < REJOINED {
+        for at in old..std.num.min(old + REACH, end - 1) {
+            if g.history[at] == token {
+                g.at = at + 1
+                g.matched = REJOINED
+                g.broken = .None
+                return
+            }
+        }
+    }
+    g.since += 1
+    if g.since > REACH { g.broken = .None }
 }
 
 /// The number of tokens worth putting through the next pass, as an index into `WIDTHS`, and how much
-/// faster than one at a time that is expected to be. `room` limits the tokens.
-pub fn Guesser.plan(g: Guesser, room: u64) -> (u64, f64) {
+/// faster than one at a time that is expected to be. `room` limits the tokens, and `exact` leaves out
+/// the widths without decode kernels.
+pub fn Guesser.plan(g: Guesser, room: u64, exact: bool) -> (u64, f64) {
     if g.matched == 0 { return (0, 1.0) }
     let best: (u64, f64) = (0, 1.0)
     let expected: f64 = 0.0
     let sure: f64 = 1.0
     let w: u64 = 0
-    for i in 0..WIDTHS[3] {
+    for i in 0..WIDTHS[if exact { EXACT } else { WIDTHS.len() } - 1] {
         // Token i of the pass counts if every guess before it was right.
         expected += sure
         sure *= g.rates[grade(g.matched + i)]
@@ -92,13 +132,35 @@ test "repeated text is guessed and novel text is not" {
     assert g.guess(0) == 5 && g.guess(1) == 6
     g.push(99)
     assert g.matched == 0
-    assert g.plan(100).0 == 0
+    assert g.plan(100, false).0 == 0
 }
 
 test "a reliable loop earns the widest pass" {
     let g = Guesser.new()
     for i in 0..400u32 { g.push(i % 40) }
-    let (w, gain) = g.plan(100)
-    assert WIDTHS[w] >= 4 && gain > 1.5
-    assert g.plan(1).0 == 0
+    let (w, gain) = g.plan(100, false)
+    assert WIDTHS[w] >= 16 && gain > 3.0
+    let (e, _) = g.plan(100, true)
+    assert e > 0 && e < EXACT
+    assert g.plan(1, false).0 == 0
+}
+
+test "a copy goes on after an edit" {
+    let g = Guesser.new()
+    for i in 0..60u32 { g.push(i) }
+    for i in 0..20u32 { g.push(i) }
+    // Token 20 is replaced by 900: token 21 should be next.
+    g.push(900)
+    assert g.matched > 0 && g.guess(0) == 21
+    for i in 21..40u32 { g.push(i) }
+    // Two new tokens where 40 was, then the old text from 41.
+    g.push(901)
+    g.push(902)
+    g.push(41)
+    assert g.guess(0) == 42 && g.guess(1) == 43
+    // Tokens 42 to 44 are left out.
+    for i in 42..50u32 { g.push(i) }
+    g.push(53)
+    g.push(54)
+    assert g.guess(0) == 55
 }

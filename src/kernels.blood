@@ -236,6 +236,12 @@ inline float noise(uint seed, uint pos, uint id) {
   h = (h ^ (h >> 16)) * 0x7FEB352Du; h = (h ^ (h >> 15)) * 0x846CA68Bu; h ^= h >> 16;
   return -log(-log((float(h >> 9) + 0.5f) * 0x1p-23f));
 }
+// A score and its token id as one number: the larger is the better token, and equal scores go to the lower id.
+inline ulong rank_key(float z, uint id) {
+  const uint bits = as_type<uint>(z), order = bits >> 31 ? ~bits : bits | 0x80000000u;
+  return ((ulong)order << 32) | (0xFFFFFFFFu - id);
+}
+inline float score_of(uint order) { return as_type<float>(order >> 31 ? order & 0x7FFFFFFFu : ~order); }
 template <uint T>
 kernel void score(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const float *h [[buffer(2)]],
                   device const float *norm [[buffer(3)]], device atomic_ulong *best [[buffer(4)]], device float *logits [[buffer(5)]],
@@ -305,17 +311,18 @@ inline void unpack(device const uint4 *tile, uint base, uint lane, threadgroup h
   }
 }
 
-// Y = X W^T for many tokens: RB row blocks by SG * 32 tokens per threadgroup. The simdgroups unpack
-// the weights together, one row block each, then each multiplies all of them by its own 32 tokens.
-// Products are half precision; sums move to float after every tile.
-template <uint RB, uint SG>
+// Y = X W^T for many tokens: RB row blocks by SG * TB * 8 tokens per threadgroup. The simdgroups unpack
+// the weights together, one row block each, then each multiplies all of them by its own TB * 8 tokens.
+// Products are half precision; sums move to float after every tile. With RANK, the rows are the
+// vocabulary: each threadgroup only keeps its best two scores for every token, for `pick`.
+template <uint RB, uint TB, uint SG, bool RANK>
 kernel void wide(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer(1)]], device const half *x [[buffer(2)]],
-                 device float *y [[buffer(3)]], threadgroup half *mem [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                 device float *y [[buffer(3)]], device uint4 *tops [[buffer(4)]], threadgroup half *mem [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint block = tg.x * RB, token = (tg.y * SG + sg) * 32, cols = s.tiles * 256;
+  const uint block = tg.x * RB, token = (tg.y * SG + sg) * TB * 8, cols = s.tiles * 256;
   const bool busy = token < s.count;
-  half8x8 part[RB][4]; float2 sum[RB][4];
-  UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) { part[r][t] = half8x8(0.h); sum[r][t] = 0; } }
+  half8x8 part[RB][TB]; float2 sum[RB][TB];
+  UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < TB; t++) { part[r][t] = half8x8(0.h); sum[r][t] = 0; } }
   device const uint4 *tile = w + (ulong)(block + sg) * s.tiles * TILE;
   for (uint c = 0; c < s.tiles; c++, tile += TILE) {
     unpack(tile, s.base, lane, mem + sg * 8 * 256);
@@ -323,27 +330,60 @@ kernel void wide(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer
     if (busy) {
       device const half *xc = x + (ulong)token * cols + c * 256;
       for (uint j = 0; j < 256; j += 8) {
-        half8x8 a[RB], b[4];
+        half8x8 a[RB], b[TB];
         UNROLL for (uint r = 0; r < RB; r++) simdgroup_load(a[r], mem + r * 8 * 256 + j, 256, ulong2(0), true);
-        UNROLL for (uint t = 0; t < 4; t++) simdgroup_load(b[t], xc + t * 8 * cols + j, cols);
-        UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) simdgroup_multiply_accumulate(part[r][t], b[t], a[r], part[r][t]); }
+        UNROLL for (uint t = 0; t < TB; t++) simdgroup_load(b[t], xc + t * 8 * cols + j, cols);
+        UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < TB; t++) simdgroup_multiply_accumulate(part[r][t], b[t], a[r], part[r][t]); }
       }
-      UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) {
+      UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < TB; t++) {
         sum[r][t] += float2(reinterpret_cast<thread half2 &>(part[r][t])); part[r][t] = half8x8(0.h); } }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (!busy) return;
   threadgroup float *f = (threadgroup float *)mem + sg * 64;
-  UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < 4; t++) {
+  ulong first[TB]; uint second[TB];
+  UNROLL for (uint t = 0; t < TB; t++) { first[t] = 0; second[t] = 0; }
+  UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < TB; t++) {
     simdgroup_store(reinterpret_cast<thread simdgroup_matrix<float, 8, 8> &>(sum[r][t]), f, 8);
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    if (lane < 8) UNROLL for (uint j = 0; j < 8; j++) y[(ulong)(token + t * 8 + lane) * s.rows + (block + r) * 8 + j] = f[lane * 8 + j];
+    if (lane < 8) UNROLL for (uint j = 0; j < 8; j++) {
+      const float z = f[lane * 8 + j];
+      const uint row = (block + r) * 8 + j;
+      if (RANK) {
+        const ulong k = rank_key(s.heat > 0 ? z / s.heat + noise(s.seed, s.pos + token + t * 8 + lane, row) : z, row);
+        second[t] = max(second[t], uint(min(first[t], k) >> 32)); first[t] = max(first[t], k);
+      } else y[(ulong)(token + t * 8 + lane) * s.rows + row] = z;
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
   } }
+  if (RANK && lane < 8) UNROLL for (uint t = 0; t < TB; t++) if (token + t * 8 + lane < s.count)
+    tops[tg.x * s.count + token + t * 8 + lane] = uint4(as_type<uint2>(first[t]), second[t], 0);
 }
-template [[host_name("wide")]] kernel void wide<4, 4>(device const uint4 *, constant Shape &, device const half *, device float *, threadgroup half *, uint2, uint, uint);
-template [[host_name("narrow")]] kernel void wide<1, 1>(device const uint4 *, constant Shape &, device const half *, device float *, threadgroup half *, uint2, uint, uint);
+#define WIDES(NAME, RB, TB, SG, RANK) template [[host_name(NAME)]] kernel void wide<RB, TB, SG, RANK>(device const uint4 *, constant Shape &, device const half *, device float *, device uint4 *, threadgroup half *, uint2, uint, uint);
+#define WIDE(TOKENS, RB, TB, SG) WIDES("wide" #TOKENS, RB, TB, SG, false) WIDES("rank" #TOKENS, RB, TB, SG, true)
+WIDE(8, 1, 1, 1)
+WIDE(16, 2, 1, 2)
+WIDE(32, 2, 2, 2)
+WIDE(64, 4, 2, 4)
+WIDE(128, 4, 4, 4)
+
+// The best token after each row of a checked batch, and how far its score is ahead of the second.
+// `tiles` is the number of threadgroups that left their best two.
+kernel void pick(constant Shape &s [[buffer(1)]], device const uint4 *tops [[buffer(4)]], device uint2 *picked [[buffer(5)]],
+                 uint token [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+  ulong first = 0; uint second = 0;
+  for (uint g = lane; g < s.tiles; g += 32) {
+    const uint4 v = tops[g * s.count + token];
+    const ulong k = as_type<ulong>(v.xy);
+    second = max(second, max(v.z, uint(min(first, k) >> 32))); first = max(first, k);
+  }
+  const uint2 k = as_type<uint2>(first);
+  const uint high = simd_max(k.y), low = simd_max(k.y == high ? k.x : 0u);
+  const uint next = simd_max(k.y == high && k.x == low ? second : k.y);
+  const float lead = (score_of(high) - score_of(next)) * (s.heat > 0 ? s.heat : 1.f);
+  if (lane == 0) picked[token] = uint2(0xFFFFFFFFu - low, as_type<uint>(lead));
+}
 
 // Prefill attention: one head by 32 queries per threadgroup, eight queries per simdgroup, folding
 // 32 keys at a time into a running softmax. The simdgroups fetch each block of keys and values

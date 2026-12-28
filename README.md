@@ -28,7 +28,8 @@ between. The GPU kernels are in Metal's shading language, inside [`kernels.blood
 - **Quick to read.** It reads a 512-token prompt 1.25 times as fast as BaseRT, 1.33 times as fast as llama.cpp and 1.36 times as fast as MLX.
 - **Close to the memory limit.** It writes 100 tokens per second, where this Mac's memory allows about 110 with one token per pass.
 - **Smaller weights, nothing lost.** A lossless repacking makes every token read 5.6% less memory.
-- **Guesses ahead.** Text that repeats is guessed and checked several tokens at a time. The output stays the same.
+- **Guesses ahead.** Text that repeats is guessed and checked up to 128 tokens at a time, which makes copying and editing several times faster.
+- **Remembers conversations.** Clients of the server that take turns do not have to have their prompts read again.
 - **Checked.** Tokens and predictions are compared with Hugging Face and MLX. See [Correctness](#correctness).
 
 > [!NOTE]
@@ -98,9 +99,11 @@ The model and the program go in `.local/`, so deleting that folder removes both.
 | `--ctx N` | Tokens the conversation can hold | 8192 |
 | `--think` | Let the model reason first | off |
 | `--no-guess` | Never guess ahead | off |
+| `--exact` | Guess ahead by 8 tokens at most, so that guessing cannot change a single bit | off |
 | `--share S` | Part of prompt work given to the CPU | 0.33 |
 | `--host ADDR` | `serve`: address to listen on | 127.0.0.1 |
 | `--port N` | `serve`: port to listen on; 0 takes any free one | 8080 |
+| `--keep MB` | `serve`: memory for conversations that take turns; 0 keeps only the last one | 1024 |
 | `--logits FILE` | `ids`: save the scores after the prompt | none |
 
 </details>
@@ -122,6 +125,8 @@ The model and the program go in `.local/`, so deleting that folder removes both.
 - **One answer at a time.** Up to 32 requests wait in line. A client that hangs up gives its place to the next.
 - **The cache is kept between requests.** Only what differs from the last conversation is read again: the previous
   answer, because the model's template drops its reasoning, and the new message.
+- **Clients can take turns.** A conversation that another one replaces is copied aside and copied back when it goes on.
+  `--keep` sets the memory for that. A thousand tokens take 115 MB.
 - **No password and no encryption.** By default only programs on this Mac can connect. With `--host 0.0.0.0`, everyone on
   the network can.
 
@@ -139,13 +144,19 @@ Medians of 4 rounds in tokens per second, measured in December 2026 on a MacBook
 | MLX | 819 | 92 | 85 |
 | llama.cpp | 839 | 79 | 75 |
 
-**Guessing ahead** goes past the memory limit when text repeats. Single runs of 199 new tokens:
+**Guessing ahead** goes past the memory limit when text repeats. Single runs of up to 600 new tokens, with other programs
+running on the Mac:
 
-| Task | Without guessing | With guessing |
-|---|---:|---:|
-| Rename a class in a Python file | 97 | **136** |
-| Write a JSON list | 97 | **109** |
-| Explain something, tell a story | 97 to 99 | 96 to 99 |
+| Task | Without guessing | With `--exact` | With guessing |
+|---|---:|---:|---:|
+| Add comments to a Python file | 82 | 129 | **295** |
+| Rename a function in a Python file | 82 | 136 | **229** |
+| Correct the spelling of a text | 81 | 111 | **138** |
+| Write a JSON list | 80 | 99 | **96** |
+| Explain something, tell a story | 82 | 81 to 84 | 79 to 88 |
+
+**Taking turns.** Three clients of the server with conversations of about 1,900 tokens each: the first token of a later
+turn comes after 95 ms, against 2,700 ms when the whole prompt has to be read again.
 
 > [!NOTE]
 > **How to read these numbers**
@@ -182,7 +193,7 @@ flowchart LR
     C --> D
     D -- last token, without leaving the GPU --> D
     D --> O[Text]
-    O -. seen before .-> S["Guess up to 7 tokens"] -. checked in one pass .-> D
+    O -. seen before .-> S["Guess up to 127 tokens"] -. checked in one pass .-> D
 ```
 
 Writing is limited by memory: the GPU here reads about 105 GB/s, and every token needs all 914 MB of weights. Reading a
@@ -199,8 +210,10 @@ prompt is limited by arithmetic. The two need different tricks:
   Sampling works the same way: random noise added to the scores gives exact temperature sampling.
 - **Prompts on both processors.** The GPU and the CPU's matrix unit share memory and barely slow each other down, so the
   CPU multiplies the last third of every matrix while the GPU does the rest.
-- **Careful guessing.** When the last few tokens have appeared before, the engine guesses that the same text follows. The
-  batched kernels do the same arithmetic in the same order as the single-token ones, so a guess never changes the output.
+- **Careful guessing.** When the last few tokens have appeared before, the engine guesses that the same text follows, and
+  picks the thread up again after an edit. Up to 8 tokens are checked by kernels that do the same arithmetic in the same
+  order as the single-token one. Longer runs go through the prompt kernels, which round differently: a token from them
+  only counts if its score is clearly ahead of the second best, and closer calls are decided one token at a time.
 
 <details>
 <summary><b>Where to find what</b></summary>
@@ -229,7 +242,9 @@ prompt is limited by arithmetic. The two need different tricks:
 | Best next token against MLX in 32-bit floats, 33 prompt lengths from 1 to 1,100 | Same every time |
 | Mean KL divergence from those 32-bit scores | 4.2e-5, against 7.0e-4 for MLX in its normal precision |
 | Two 100-token answers against MLX in 32-bit floats | Same, token for token |
-| Five 100-token answers with and without guessing | Same, token for token |
+| Six answers of up to 600 tokens with and without `--exact` guessing | Same, token for token |
+| The same with the longer guesses of the default | Five the same; one took the other of two tokens whose scores were 0.04 apart |
+| 7,072 scores from the prompt kernels against the single-token ones | No other best token with a lead above 0.11; a guess needs 0.25 |
 | Six conversations sent to the server, against Hugging Face's chat template | Same prompt length, same answers |
 
 `blood test` runs the unit tests. [`bench/accuracy.py`](bench/accuracy.py) and [`bench/tokens.py`](bench/tokens.py)
@@ -239,8 +254,8 @@ clients at once, clients that hang up and requests that make no sense.
 ## Limits
 
 - Only Qwen3-1.7B in MLX's 4-bit format has been tested.
-- One answer at a time. The server keeps one conversation in its cache, so clients that take turns make it read more.
-- The first answer after loading can take about a second to start.
+- One answer at a time.
+- The first answer of `run` can take up to a second to start. `chat` and `serve` warm up before they are ready.
 - The CPU's share of prompt work is tuned for a base M4. Other chips will want another `--share`.
 - Blood is pre-alpha, so a newer compiler may need changes here.
 

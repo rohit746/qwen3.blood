@@ -7,6 +7,12 @@ namespace engine
 
 const LISTENER: u64 = 0
 const MAX_CONNS: u64 = 64
+/// Conversations are told apart by where a new prompt leaves the text in the cache. One that leaves it
+/// no more than this many tokens before the end of the last prompt goes on with that conversation:
+/// the template changes the start of the model's own message once it is an earlier one.
+const OPENING: u64 = 8
+/// Copying fewer tokens than this is not worth it.
+const KEEP_MIN: u64 = 32
 /// Answers waiting for the engine or being written.
 const MAX_JOBS: u64 = 32
 const READ: u64 = 64 * 1024
@@ -21,6 +27,9 @@ pub struct ServeOptions {
     pub max: u64
     pub think: bool
     pub guess: bool
+    pub exact: bool
+    /// Most bytes of memory for conversations that are not in the cache.
+    pub room: u64
 }
 
 pub bundle Sockets = { std.sys.Net, std.sys.Poll }
@@ -66,6 +75,14 @@ priv struct Job {
     first: u64 = 0
 }
 
+/// A conversation another one has replaced in the cache.
+priv struct Aside {
+    kept: Kept
+    tokens: Vec<u32>
+    /// Length of its last prompt.
+    asked: u64
+}
+
 priv struct Server {
     options: ServeOptions
     started: u64
@@ -75,6 +92,10 @@ priv struct Server {
     asked: u64
     /// Tokens the engine's cache holds, from its start.
     cached: Vec<u32>
+    /// Length of the prompt that `cached` starts with.
+    prompted: u64
+    /// Other conversations, the one used last at the end.
+    aside: Vec<Aside>
     guesser: Guesser
     stream: Stream
 }
@@ -265,23 +286,68 @@ priv fn Server.show(mut s: Server, i: u64, p: Part) {
     else { s.jobs[0].text.push(p.text) }
 }
 
+/// How many tokens of `prompt` the text `held` can stand in for. The last one has to be read again,
+/// for the scores that follow it.
+priv fn shared(held: [u32], prompt: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < held.len() && n + 1 < prompt.len() && held[n] == prompt[n] { n += 1 }
+    n
+}
+
+/// Makes the cache hold as much of `prompt` as is known, and returns how much that is. A conversation
+/// this would destroy is set aside, and the best one set aside is brought back.
+priv fn Server.recall(mut s: Server, mut g: Engine, prompt: [u32]) -> u64 needs { Device } fails { GpuFault } {
+    let same = shared(s.cached, prompt)
+    if same + OPENING < s.prompted && s.cached.len() >= same + KEEP_MIN { s.set_aside(g)? }
+    g.rewind(same)
+    let best: Option<u64> = .None
+    let most = same + KEEP_MIN
+    for i in 0..s.aside.len() {
+        let n = shared(s.aside[i].tokens, prompt)
+        if n >= most { best = .Some(i); most = n + 1 }
+    }
+    if best is .Some(i) {
+        same = most - 1
+        g.bring_back(s.aside[i].kept, same)?
+        // It is in the cache again, unless only its start was borrowed.
+        if same + OPENING >= s.aside[i].asked { s.forget(g, i) }
+    }
+    s.cached.clear()
+    for id in prompt[0..same] { s.cached.push(id) }
+    s.prompted = prompt.len()
+    same
+}
+
+/// Copies the conversation in the cache to memory of its own, in place of the ones used longest ago.
+priv fn Server.set_aside(mut s: Server, g: Engine) needs { Device } fails { GpuFault } {
+    let bytes = g.pos * g.token_bytes()
+    if bytes > s.options.room { return }
+    let used = bytes
+    for a in s.aside { used += a.kept.tokens * g.token_bytes() }
+    while used > s.options.room {
+        used -= s.aside[0].kept.tokens * g.token_bytes()
+        s.forget(g, 0)
+    }
+    if g.keep()? is .Some(kept) { s.aside.push(Aside { kept, tokens: s.cached.clone(), asked: s.prompted }) }
+}
+
+priv fn Server.forget(mut s: Server, g: Engine, i: u64) needs { Device } {
+    g.drop_kept(s.aside[i].kept)
+    let _ = (try s.aside.remove(i)).ok()
+}
+
 /// Moves the first job on by one part of its prompt or one token.
 priv fn Server.work(mut s: Server, mut g: Engine, t: Tokenizer, mut poll: std.sys.Poller) needs { Device, std.tasks.Tasks, Sockets, std.sys.Clock, std.sys.Stdio } fails { GpuFault, ContextFull } {
     let .Some(i) = s.find(s.jobs[0].fd) else { return }
     let size = s.jobs[0].prompt.len()
     if s.jobs[0].reused.is_none() {
-        // Keep the cache as far as the prompts agree. The last token has to be read again, for the
-        // scores that follow it.
-        let same: u64 = 0
-        while same < s.cached.len() && same + 1 < size && s.cached[same] == s.jobs[0].prompt[same] { same += 1 }
-        s.cached.truncate(same)
-        g.rewind(same)
+        s.jobs[0].began = std.perf.now_ns()
+        let same = s.recall(mut g, s.jobs[0].prompt)?
         g.heat = s.jobs[0].heat.to_f32()
         g.seed = (s.jobs[0].seed & 0xFFFFFFFF).to_u32()
         s.guesser = Guesser.new()
         for id in s.jobs[0].prompt { s.guesser.push(id) }
         s.jobs[0].reused = .Some(same)
-        s.jobs[0].began = std.perf.now_ns()
         if s.jobs[0].stream {
             open_events(mut s.conns[i].outbox, s.jobs[0].chunks, s.jobs[0].keep)
             push_event(mut s.conns[i].outbox, s.jobs[0].chunks, first_json(s.jobs[0].label))
@@ -295,7 +361,7 @@ priv fn Server.work(mut s: Server, mut g: Engine, t: Tokenizer, mut poll: std.sy
         for id in s.jobs[0].prompt[from..to] { s.cached.push(id) }
         if to < size { s.flush(mut g, mut poll, i)?; return }
         s.jobs[0].first = std.perf.now_ns()
-        s.stream = Stream.new(token, s.jobs[0].limit - 1, s.options.guess)
+        s.stream = Stream.new(token, s.jobs[0].limit - 1, s.options.guess, s.options.exact)
         s.guesser.push(token)
     } else {
         token = g.next(mut s.stream, mut s.guesser)? ?? END_OF_TEXT
@@ -342,7 +408,7 @@ pub fn serve(mut g: Engine, t: Tokenizer, move options: ServeOptions) needs { De
     defer { std.sys.Poll.close(mut poll) ?? () }
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     std.sys.Stdio.eprintln("${options.name} is at http://${options.addr.with_port(std.sys.Net.local_port(listener)?)}/v1. Control-C ends.")
-    let s = Server { options, started: seconds(), conns: [], jobs: [], asked: 0, cached: [], guesser: Guesser.new(), stream: Stream.new(0, 0, false) }
+    let s = Server { options, started: seconds(), conns: [], jobs: [], asked: 0, cached: [], prompted: 0, aside: [], guesser: Guesser.new(), stream: Stream.new(0, 0, false, false) }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         let _ = std.sys.Poll.wait(mut poll, mut ready, if s.jobs.len() > 0 { .Some(0) } else { .None })?

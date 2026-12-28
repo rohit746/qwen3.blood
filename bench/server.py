@@ -75,6 +75,14 @@ def main():
     check('a stream adds up to the whole answer', joined == text(whole) and ev[-1]['usage']['completion_tokens'] == whole['usage']['completion_tokens'] and data.endswith(b'data: [DONE]\n\n'))
     more = chat([u(q), a(text(whole)), u('Now one about the sky.')])
     check('a follow-up reuses the cache', more['usage']['prompt_tokens_details']['cached_tokens'] >= 10, str(more['usage']))
+    # Clients that take turns: the cache must come back, whole, and say the same as if it had been read again.
+    long = [[u(f'{n}. ' + ' '.join(f'{w} {i * n}' for i in range(120)) + '. What is the last number?')] for n, w in ((3, 'red'), (5, 'blue'), (7, 'green'))]
+    first = [chat(m, max_tokens=12) for m in long]
+    again = [chat(m, max_tokens=12) for m in long]
+    kept = [r['usage']['prompt_tokens'] - r['usage']['prompt_tokens_details']['cached_tokens'] for r in again]
+    check('clients that take turns keep their cache', kept == [1, 1, 1] and [text(r) for r in first] == [text(r) for r in again], f'{kept} tokens read again')
+    on = [chat(m + [a(text(r)), u('Double it.')], max_tokens=12) for m, r in zip(long, first)]
+    check('their conversations go on', all(r['usage']['prompt_tokens'] - r['usage']['prompt_tokens_details']['cached_tokens'] < 60 for r in on), str([r['usage'] for r in on][0]))
     cut = chat('Count from 1 to 20, separated by commas.', stop=['7'])
     check('a stop string ends the answer', '6' in text(cut) and '7' not in text(cut) and cut['choices'][0]['finish_reason'] == 'stop', repr(text(cut)))
     check('max_tokens ends the answer', chat(q, max_tokens=3)['choices'][0]['finish_reason'] == 'length')
