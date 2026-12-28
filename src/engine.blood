@@ -438,6 +438,9 @@ pub fn Engine.stop(mut g: Engine, mut s: Stream) needs { engine.metal.Mtl } fail
 /// Empties the cache.
 pub fn Engine.reset(mut g: Engine) { g.pos = 0 }
 
+/// Forgets everything in the cache after the first `pos` tokens. No stream may be running.
+pub fn Engine.rewind(mut g: Engine, pos: u64) { g.pos = std.num.min(g.pos, pos) }
+
 /// The scores kept by the last pass that asked for them, as little-endian `f32` bytes.
 pub fn Engine.last_logits(g: Engine) -> Vec<u8> needs { engine.metal.Mtl, std.Unsafe } {
     let p = std.ffi.MutPtr.from_raw<u32>(engine.metal.Mtl.contents(g.b.logits).raw())

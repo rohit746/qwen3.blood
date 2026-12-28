@@ -6,6 +6,7 @@ const USAGE: str = """
     engine pack DIR                 prepare the MLX 4-bit checkpoint in DIR (once)
     engine chat [DIR] [options]     talk to the model
     engine run DIR PROMPT [options] answer one prompt
+    engine serve [DIR] [options]    answer chat completions over HTTP
     engine bench DIR [PROMPT NEW REPS]
                                     measure with random prompt tokens (512 128 5)
     engine ids DIR FILE NEW [options]
@@ -19,10 +20,12 @@ const USAGE: str = """
     --think        let the model reason first
     --no-guess     never check guessed tokens in batches; the output is the same either way
     --share S      part of prompt work given to the CPU (0.33)
+    --host ADDR    with serve: the address to listen on (127.0.0.1)
+    --port N       with serve: the port to listen on, 0 for any (8080)
     --logits FILE  with ids: save the scores after the prompt as f32
     """
 
-/// The checkpoint folder used when `chat` is given none.
+/// The checkpoint folder used when `chat` or `serve` is given none.
 const DEFAULT_DIR: str = ".local/models/qwen3-1.7b-4bit"
 
 priv struct Args {
@@ -36,7 +39,13 @@ priv struct Args {
     guess: bool = true
     share: Option<f64> = .None
     logits: Option<str> = .None
+    host: str = "127.0.0.1"
+    port: u16 = 8080
 }
+
+/// The server cannot use the network.
+@derive(Show)
+priv struct Offline { why: str }
 
 /// A command line this program does not understand.
 @derive(Show)
@@ -63,6 +72,12 @@ priv fn parse_args(args: [str]) -> Args fails { Usage } {
         else if name == "--max" { a.max = std.num.max(1u64, std.num.parse_u64(v) catch { _ => fail bad }) }
         else if name == "--ctx" { a.ctx = std.num.parse_u64(v) catch { _ => fail bad } }
         else if name == "--share" { a.share = .Some(std.num.parse_f64(v) catch { _ => fail bad }) }
+        else if name == "--host" { a.host = v.clone() }
+        else if name == "--port" {
+            let n = std.num.parse_u64(v) catch { _ => fail bad }
+            if n > 65535 { fail bad }
+            a.port = n.to_u16()
+        }
         else if name == "--logits" { a.logits = .Some(v.clone()) }
         else { fail Usage { why: "unknown option $name" } }
     }
@@ -109,18 +124,8 @@ priv fn answer(mut g: Engine, mut guesser: Guesser, t: Tokenizer, a: Args, text:
         ids.push(TURN_END)
         t.encode("\n", mut ids)
     }
-    ids.push(TURN_START)
-    t.encode("user\n${engine.metal.compose(text)}", mut ids)
-    ids.push(TURN_END)
-    t.encode("\n", mut ids)
-    ids.push(TURN_START)
-    t.encode("assistant\n", mut ids)
-    if !a.think {
-        ids.push(THINK_START)
-        t.encode("\n\n", mut ids)
-        ids.push(THINK_END)
-        t.encode("\n\n", mut ids)
-    }
+    push_turn(t, "user", text, mut ids)
+    open_turn(t, a.think, mut ids)
     let t0 = std.perf.now_ns()
     let last = g.prefill(ids, false)?
     let t1 = std.perf.now_ns()
@@ -191,6 +196,24 @@ priv fn run_once(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sy
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
     let _ = answer(mut g, mut Guesser.new(), Tokenizer.open(a.plain[1])?, a, a.plain[2], .None)?
+}
+
+priv fn serve_chat(a: Args) needs { Device, std.tasks.Tasks, Sockets, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Usage, Offline, BadModel, engine.metal.MetalError, GpuFault, ContextFull, std.sys.IoError } {
+    if a.plain.len() > 2 { fail Usage { why: "serve takes one DIR" } }
+    let dir = if a.plain.len() > 1 { a.plain[1].clone() } else { DEFAULT_DIR }
+    let addr = std.sys.SocketAddr.parse_ip(a.host, a.port) catch { std.Malformed { .. } => fail Usage { why: "--host does not take ${a.host}" } }
+    let map = open_weights(dir)?
+    defer { let _ = (try std.ReadMap.close(move map)).ok() }
+    let g = Engine.open(map.view_of(), a.ctx)?
+    a.apply(mut g)?
+    let name = std.path.file_name(dir) ?? "qwen3"
+    let t = Tokenizer.open(dir)?
+    try {
+        serve(mut g, t, ServeOptions { addr, name, heat: a.heat, seed: a.seed, max: a.max, think: a.think, guess: a.guess })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Offline { why: "cannot serve on $addr: $kind" }
+        _ => ?
+    }
 }
 
 priv fn ids(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { Usage, BadModel, engine.metal.MetalError, GpuFault, ContextFull, std.sys.IoError, std.Malformed, std.Overflow } {
@@ -271,13 +294,14 @@ priv fn bench(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.F
     std.sys.Stdio.write_out("pp$np ${pre[reps / 2]} tok/s  tg$nd ${dec[reps / 2]} tok/s  (medians of $reps)\n")?
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, Sockets } {
     try {
         let a = parse_args(std.os.args())?
         let verb = if a.plain.len() > 0 { a.plain[0].clone() } else { "" }
         provide { engine.metal.Mtl, Accelerate, std.Unsafe, std.tasks.PoolTasks } {
             if verb == "chat" { chat(a)? }
             else if verb == "run" { run_once(a)? }
+            else if verb == "serve" { serve_chat(a)? }
             else if verb == "bench" { bench(a)? }
             else if verb == "ids" { ids(a)? }
             else if verb == "tokens" { tokens(a)? }
@@ -294,6 +318,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         engine.metal.MetalError { message } => { std.sys.Stdio.eprintln("Metal: $message"); 1 }
         GpuFault { status } => { std.sys.Stdio.eprintln("the GPU stopped with status $status"); 1 }
         ContextFull { capacity } => { std.sys.Stdio.eprintln("the text does not fit in $capacity tokens; raise --ctx"); 1 }
+        Offline { why } => { std.sys.Stdio.eprintln(why); 1 }
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path; if the model is new, run `engine pack` first"); 1 }
         std.json.Bad { .. } => { std.sys.Stdio.eprintln("malformed JSON in the checkpoint"); 1 }
         std.Malformed { .. } => { std.sys.Stdio.eprintln("malformed text or number"); 1 }

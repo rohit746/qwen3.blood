@@ -10,6 +10,7 @@ random.seed(7); os.makedirs('.local/tmp', exist_ok=True)
 cases=["Hello, world!","I'll say it's what we'VE done, they'D know 'tis","  leading and  double   spaces ","tabs\t\tand\r\nwindows\r\n\r\nlines \n \n x","x=1;y+=2 // 3.14159 e-10 12345",
 "नमस्ते दुनिया, हिन्दी में लिखा गया वाक्य।","你好，世界！今天天气怎么样？","こんにちは世界 カタカナ","Привет, как дела? Ёлка","مرحبا بالعالم كَتَبَ","👩‍👩‍👧‍👦 family 🇮🇳 flags 🏳️‍🌈","Cafe\u0301 vs Café, A\u030angstro\u0308m","½ ² Ⅷ ٣ ５","\u00a0nbsp\u2003em\u3000wide","a\u200bb zero width","def f(x):\n    return x**2  # square\n\n\nclass A:\n\tpass\n","!!!???...---===>>>","\n\n\n","   ","a"*300,"the "*200]
 cases.append(open('src/engine.blood').read()); cases.append(open('src/kernels.blood').read()[:20000])
+cases+=[''.join(random.choice(c) for _ in range(n)) for c in ("abcdefghijklmnopqrstuvwxyz","etaoinshr","aab","的一是不了人我在有他","éüñß","=-+*/") for n in (120,130,700,5000)]
 alph="ab Z'9\n\r\t .,!éß中\u0301नि👍\u00a0-_"
 cases+=[''.join(random.choice(alph) for _ in range(random.randint(1,60))) for _ in range(150)]
 def mine(ic):

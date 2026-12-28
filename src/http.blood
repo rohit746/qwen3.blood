@@ -1,0 +1,152 @@
+/// The part of HTTP/1.1 the server needs: reading requests with a known length, and writing plain
+/// answers and event streams. Nothing here touches a socket.
+namespace engine
+
+const MAX_HEAD: u64 = 64 * 1024
+const MAX_BODY: u64 = 4 * 1024 * 1024
+
+/// A request the server will not carry out: the HTTP status, a reason for people and, where clients
+/// look for one, a code for programs.
+@derive(Show)
+pub struct Refusal {
+    pub status: u64
+    pub why: str
+    pub code: str = ""
+}
+
+pub struct Request {
+    pub method: str
+    pub path: str
+    /// Where the body lies in the bytes that were read; the next request starts at `end`.
+    pub start: u64
+    pub end: u64
+    /// Whether the connection stays open after the answer.
+    pub keep: bool
+    /// Whether the client understands an answer in chunks, which HTTP/1.0 lacks.
+    pub chunks: bool
+}
+
+pub enum Arrival {
+    /// More bytes are needed; `asks` if the client waits for permission to send the body.
+    Partial { asks: bool }
+    Whole(Request)
+}
+
+/// Reads the request at the start of `inbox`.
+pub fn read_request(inbox: [u8]) -> Arrival fails { Refusal } {
+    let head = std.bytes.find(inbox, 0, inbox.len(), "\r\n\r\n")
+    if head > MAX_HEAD { fail Refusal { status: 431, why: "the request's headers are too long" } }
+    if head == inbox.len() { return .Partial(false) }
+    let text = std.text.from_utf8_slice(inbox[0..head]) catch { std.Malformed { .. } => fail Refusal { status: 400, why: "the request's headers are not UTF-8" } }
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") { fail Refusal { status: 400, why: "this is not an HTTP/1.1 request" } }
+    let modern = words[2] != "HTTP/1.0"
+    let keep = modern
+    let asks = false
+    let length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let field = lines[i].split_once(":") catch { NotFound {} => fail Refusal { status: 400, why: "a header has no colon" } }
+        let name = std.text.ascii_lower_str(field.before)
+        let value = std.text.ascii_lower_str(field.after.trim())
+        if name == "content-length" {
+            let n = std.num.parse_u64(value) catch { _ => fail Refusal { status: 400, why: "Content-Length is not a number" } }
+            if length is .Some(old) && old != n { fail Refusal { status: 400, why: "two different Content-Length headers" } }
+            length = .Some(n)
+        }
+        else if name == "transfer-encoding" { fail Refusal { status: 411, why: "send the body with a Content-Length, not in chunks" } }
+        else if name == "connection" {
+            if value.contains("close") { keep = false }
+            else if value.contains("keep-alive") { keep = true }
+        }
+        else if name == "expect" { asks = value == "100-continue" }
+    }
+    let size = length ?? 0
+    if size > MAX_BODY { fail Refusal { status: 413, why: "the request is larger than ${MAX_BODY / 1048576} MB" } }
+    let start = head + 4
+    if inbox.len() < start + size { return .Partial(asks) }
+    let path = words[1].split("?")[0].clone()
+    .Whole(Request { method: words[0].clone(), path, start, end: start + size, keep, chunks: modern })
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        411 => "Length Required"
+        413 => "Content Too Large"
+        431 => "Request Header Fields Too Large"
+        503 => "Service Unavailable"
+        _ => "Error"
+    }
+}
+
+/// Appends a whole answer with a JSON body.
+pub fn push_answer(mut out: std.bytes.Bytes, status: u64, json: [u8], keep: bool) {
+    out.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\n")
+    if !keep { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(json)
+}
+
+/// Starts an answer of server-sent events. Without `chunks`, closing the connection ends it.
+priv fn open_events(mut out: std.bytes.Bytes, chunks: bool, keep: bool) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n")
+    if chunks { out.push_str("Transfer-Encoding: chunked\r\n") }
+    if !keep || !chunks { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+}
+
+/// Sends one event.
+pub fn push_event(mut out: std.bytes.Bytes, chunks: bool, data: [u8]) {
+    if chunks { out.push_str("${std.text.fmt_hex_u64(data.len() + 8, 1)}\r\n") }
+    out.push_str("data: ")
+    out.push_bytes(data)
+    out.push_str("\n\n")
+    if chunks { out.push_str("\r\n") }
+}
+
+pub fn close_events(mut out: std.bytes.Bytes, chunks: bool) {
+    push_event(mut out, chunks, "[DONE]")
+    if chunks { out.push_str("0\r\n\r\n") }
+}
+
+priv fn refused(text: str) -> u64 {
+    try { let _ = read_request(text)?; 0 } catch { Refusal { status, .. } => status }
+}
+
+test "a request is read once all of it is there" {
+    let text = "POST /v1/chat/completions?x=1 HTTP/1.1\r\nHost: a\r\nCONTENT-length: 4\r\nExpect: 100-continue\r\n\r\nbodyGET / HTTP/1.1\r\n"
+    let whole = text.find("GET")?
+    assert read_request(text[0..20])? is .Partial(false)
+    assert read_request(text[0..whole - 1])? is .Partial(true)
+    let .Whole(r) = read_request(text)? else { fail Refusal { status: 0, why: "not whole" } }
+    assert r.method == "POST" && r.path == "/v1/chat/completions"
+    assert text[r.start..r.end] == "body" && r.end == whole
+    assert r.keep && r.chunks
+}
+
+test "a connection stays open unless the client says otherwise" {
+    let .Whole(a) = read_request("GET / HTTP/1.1\r\nConnection: Close\r\n\r\n")? else { fail Refusal { status: 0, why: "not whole" } }
+    let .Whole(b) = read_request("GET / HTTP/1.0\r\n\r\n")? else { fail Refusal { status: 0, why: "not whole" } }
+    assert !a.keep && a.chunks
+    assert !b.keep && !b.chunks
+}
+
+test "requests that cannot be read are refused" {
+    assert refused("hello\r\n\r\n") == 400
+    assert refused("GET / HTTP/1.1\r\nno colon\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == 400
+    assert refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == 411
+    assert refused("POST / HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n") == 413
+}
+
+test "events are framed as chunks" {
+    let out = std.bytes.Bytes.new()
+    push_event(mut out, true, "{}")
+    close_events(mut out, true)
+    assert out.to_str()? == "a\r\ndata: {}\n\n\r\ne\r\ndata: [DONE]\n\n\r\n0\r\n\r\n"
+}

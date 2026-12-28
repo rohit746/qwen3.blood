@@ -10,7 +10,7 @@ Runs Qwen3-1.7B on Apple silicon, with the GPU and the CPU's matrix unit working
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.25-d11a2f?style=flat-square&labelColor=16090c" alt="Blood 0.0.25"></a>
   <img src="https://img.shields.io/badge/Apple_silicon-Metal_+_Accelerate-d11a2f?style=flat-square&labelColor=16090c" alt="Apple silicon, Metal and Accelerate">
   <img src="https://img.shields.io/badge/weights-MLX_4--bit-d11a2f?style=flat-square&labelColor=16090c" alt="MLX 4-bit weights">
-  <img src="https://img.shields.io/badge/binary-800_KB-d11a2f?style=flat-square&labelColor=16090c" alt="800 KB binary">
+  <img src="https://img.shields.io/badge/binary-1.1_MB-d11a2f?style=flat-square&labelColor=16090c" alt="1.1 MB binary">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-d11a2f?style=flat-square&labelColor=16090c" alt="MIT license"></a>
 </p>
 
@@ -64,6 +64,15 @@ The sky appears blue because molecules in the Earth's atmosphere scatter shorter
 more efficiently than longer wavelengths.
 ```
 
+Or serve it to other programs, with the chat completions API that many of them already speak:
+
+```sh
+.local/engine serve    # http://127.0.0.1:8080/v1
+
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Why is the sky blue? One sentence."}], "stream": true}'
+```
+
 The model and the program go in `.local/`, so deleting that folder removes both. Blood keeps its own cache in `~/.cache/blood`.
 
 ### Commands
@@ -72,6 +81,7 @@ The model and the program go in `.local/`, so deleting that folder removes both.
 |---|---|
 | `engine chat [DIR] [options]` | Talks to the model |
 | `engine run DIR PROMPT [options]` | Answers one prompt |
+| `engine serve [DIR] [options]` | Answers chat completions over HTTP |
 | `engine pack DIR` | Prepares a downloaded model, once |
 | `engine bench DIR [PROMPT NEW REPS]` | Measures reading and writing speed |
 | `engine tokens DIR FILE` | Prints the token ids of a text |
@@ -89,7 +99,31 @@ The model and the program go in `.local/`, so deleting that folder removes both.
 | `--think` | Let the model reason first | off |
 | `--no-guess` | Never guess ahead | off |
 | `--share S` | Part of prompt work given to the CPU | 0.33 |
+| `--host ADDR` | `serve`: address to listen on | 127.0.0.1 |
+| `--port N` | `serve`: port to listen on; 0 takes any free one | 8080 |
 | `--logits FILE` | `ids`: save the scores after the prompt | none |
+
+</details>
+
+<details>
+<summary><b>The server</b></summary>
+
+| Request | Answer |
+|---|---|
+| `POST /v1/chat/completions` | An answer, whole or as a stream |
+| `GET /v1/models` | The model's name |
+| `GET /health` | `{"status":"ok"}` once the model is loaded |
+
+- **Understood:** `messages` with text, `stream`, `stream_options.include_usage`, `max_completion_tokens` or
+  `max_tokens`, `temperature`, `seed`, `stop`, and `chat_template_kwargs.enable_thinking`. Reasoning comes back as
+  `reasoning_content`. What a request leaves out is taken from the options above, so the default temperature is 0.
+- **Refused:** tools, images, `logprobs`, `n` above 1 and JSON output.
+- **Ignored:** `top_p`, the penalties, the `model` name and anything unknown.
+- **One answer at a time.** Up to 32 requests wait in line. A client that hangs up gives its place to the next.
+- **The cache is kept between requests.** Only what differs from the last conversation is read again: the previous
+  answer, because the model's template drops its reasoning, and the new message.
+- **No password and no encryption.** By default only programs on this Mac can connect. With `--host 0.0.0.0`, everyone on
+  the network can.
 
 </details>
 
@@ -179,6 +213,8 @@ prompt is limited by arithmetic. The two need different tricks:
 | [`cpu.blood`](src/cpu.blood) | The CPU's share of prompt work |
 | [`guess.blood`](src/guess.blood) | Guessing tokens from earlier text |
 | [`model.blood`](src/model.blood), [`pack.blood`](src/pack.blood) | The packed file format and the converter |
+| [`server.blood`](src/server.blood) | The server's sockets, its line of requests and the kept cache |
+| [`api.blood`](src/api.blood), [`http.blood`](src/http.blood) | Chat completions in JSON, and HTTP |
 | [`tokenizer.blood`](src/tokenizer.blood), [`unicode.blood`](src/unicode.blood) | Tokenizer |
 | [`metal.blood`](src/metal.blood) | Metal bindings |
 | [`bench/`](bench) | Comparison with other engines, accuracy checks and the pictures above |
@@ -189,19 +225,21 @@ prompt is limited by arithmetic. The two need different tricks:
 
 | Check | Result |
 |---|---|
-| Tokenizer against Hugging Face, 173 texts with about 17,800 tokens | Identical |
+| Tokenizer against Hugging Face, 197 texts with about 39,600 tokens | Identical |
 | Best next token against MLX in 32-bit floats, 33 prompt lengths from 1 to 1,100 | Same every time |
 | Mean KL divergence from those 32-bit scores | 4.2e-5, against 7.0e-4 for MLX in its normal precision |
 | Two 100-token answers against MLX in 32-bit floats | Same, token for token |
 | Five 100-token answers with and without guessing | Same, token for token |
+| Six conversations sent to the server, against Hugging Face's chat template | Same prompt length, same answers |
 
 `blood test` runs the unit tests. [`bench/accuracy.py`](bench/accuracy.py) and [`bench/tokens.py`](bench/tokens.py)
-repeat the first three checks.
+repeat the first three checks. [`bench/server.py`](bench/server.py) repeats the last one and tries the server with many
+clients at once, clients that hang up and requests that make no sense.
 
 ## Limits
 
 - Only Qwen3-1.7B in MLX's 4-bit format has been tested.
-- One conversation at a time, and no server.
+- One answer at a time. The server keeps one conversation in its cache, so clients that take turns make it read more.
 - The first answer after loading can take about a second to start.
 - The CPU's share of prompt work is tuned for a base M4. Other chips will want another `--share`.
 - Blood is pre-alpha, so a newer compiler may need changes here.

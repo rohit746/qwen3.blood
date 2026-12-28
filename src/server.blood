@@ -1,0 +1,365 @@
+/// An HTTP server that speaks the chat completions API.
+///
+/// One thread does everything. The engine has a single cache, so one answer is written at a time and
+/// the other requests wait in line, but sockets are looked after between every two tokens: a stream
+/// flows, a client that hangs up frees the engine at once, and small requests never wait for long.
+namespace engine
+
+const LISTENER: u64 = 0
+const MAX_CONNS: u64 = 64
+/// Answers waiting for the engine or being written.
+const MAX_JOBS: u64 = 32
+const READ: u64 = 64 * 1024
+
+pub struct ServeOptions {
+    pub addr: std.sys.SocketAddr
+    /// The model's name in answers.
+    pub name: str
+    /// Used when a request leaves them out.
+    pub heat: f64
+    pub seed: u64
+    pub max: u64
+    pub think: bool
+    pub guess: bool
+}
+
+pub bundle Sockets = { std.sys.Net, std.sys.Poll }
+
+/// One client. The socket is held as a plain number and is closed in `hang_up` alone.
+priv struct Conn {
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    /// Whether an answer is being made for it. Until it is done, later requests stay in `inbox`.
+    busy: bool = false
+    /// Whether the client was told to go on and send the body.
+    invited: bool = false
+    /// No more requests are read; the connection ends when `outbox` is empty.
+    last: bool = false
+    /// Our side has ended. What still arrives is dropped until the client ends too, because closing
+    /// earlier could destroy an answer it has not read.
+    ended: bool = false
+    /// Whether the queue also reports when `outbox` can be written.
+    blocked: bool = false
+}
+
+/// An answer for the client on `fd`.
+priv struct Job {
+    fd: i32
+    label: Label
+    prompt: Vec<u32>
+    /// Most tokens the answer may have.
+    limit: u64
+    heat: f64
+    seed: u64
+    stream: bool
+    counts: bool
+    chunks: bool
+    keep: bool
+    speech: Speech
+    thoughts: str = ""
+    text: str = ""
+    /// Prompt tokens found in the cache, once the job has started.
+    reused: Option<u64> = .None
+    new: u64 = 0
+    began: u64 = 0
+    first: u64 = 0
+}
+
+priv struct Server {
+    options: ServeOptions
+    started: u64
+    conns: Vec<Conn>
+    /// The first one has the engine.
+    jobs: Vec<Job>
+    asked: u64
+    /// Tokens the engine's cache holds, from its start.
+    cached: Vec<u32>
+    guesser: Guesser
+    stream: Stream
+}
+
+priv fn seconds() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+
+priv fn Server.find(s: Server, fd: i32) -> Option<u64> {
+    for i in 0..s.conns.len() { if s.conns[i].fd == fd { return .Some(i) } }
+    .None
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// What one read or write on a socket did.
+@derive(Copy)
+priv enum Step {
+    Moved { n: u64 }
+    /// Nothing can move for now.
+    Later
+    /// The other side is gone.
+    Gone
+}
+
+priv fn step_of(e: std.sys.IoError) -> Step {
+    match e.kind {
+        .WouldBlock => .Later
+        .Other(code) => if code == std.os.EINTR { .Later } else { .Gone }
+        _ => .Gone
+    }
+}
+
+priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, READ)?
+        if n == 0 { .Gone } else { .Moved(n) }
+    } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn send(fd: i32, from: std.bytes.Bytes, at: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Step = try { .Moved(std.sys.Net.send_from(f, from, at)?) } catch { e => step_of(e) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+/// Ends the running answer's work on the GPU and notes what the cache holds after it.
+priv fn Server.settle(mut s: Server, mut g: Engine) needs { Device } fails { GpuFault } {
+    g.stop(mut s.stream)?
+    s.cached.truncate(g.pos)
+}
+
+/// Forgets a client, and the answer it was waiting for.
+priv fn Server.hang_up(mut s: Server, mut g: Engine, mut poll: std.sys.Poller, i: u64) needs { Device, Sockets } fails { GpuFault } {
+    let fd = s.conns[i].fd
+    if s.jobs.len() > 0 && s.jobs[0].fd == fd { s.settle(mut g)? }
+    s.jobs.retain { j => j.fd != fd }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+    let _ = (try s.conns.remove(i)).ok()
+}
+
+/// Sends what the socket will take, and ends the connection after its last answer.
+priv fn Server.flush(mut s: Server, mut g: Engine, mut poll: std.sys.Poller, i: u64) needs { Device, Sockets } fails { GpuFault } {
+    let fd = s.conns[i].fd
+    let sent: u64 = 0
+    while sent < s.conns[i].outbox.len() {
+        match send(fd, s.conns[i].outbox, sent) {
+            .Moved(n) => { sent += n }
+            .Later => break
+            .Gone => { s.hang_up(mut g, mut poll, i)?; return }
+        }
+    }
+    s.conns[i].outbox.consume(sent)
+    let blocked = !s.conns[i].outbox.is_empty()
+    if blocked != s.conns[i].blocked {
+        let read = std.sys.Interest.of(.Readable)
+        let watched = try std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: fd.to_u64() + 1 }, if blocked { read.with(.Writable) } else { read })
+        if watched.is_err() { s.hang_up(mut g, mut poll, i)?; return }
+        s.conns[i].blocked = blocked
+    }
+    if !blocked && s.conns[i].last && !s.conns[i].busy && !s.conns[i].ended {
+        let f = std.os.from_raw(fd)
+        std.sys.Net.shutdown_write(f) ?? ()
+        let _ = std.os.into_raw(move f)
+        s.conns[i].ended = true
+    }
+}
+
+/// Puts a chat completion in line.
+priv fn Server.enqueue(mut s: Server, g: Engine, t: Tokenizer, i: u64, r: Request) needs { Device, std.sys.Clock } fails { Refusal } {
+    if s.jobs.len() >= MAX_JOBS { fail Refusal { status: 503, why: "too many requests are waiting" } }
+    let ask = read_ask(s.conns[i].inbox.view_range(r.start, r.end))?
+    let prompt = chat_prompt(t, ask.messages, ask.think ?? s.options.think)
+    if prompt.len() >= g.ctx {
+        fail Refusal { status: 400, code: "context_length_exceeded", why: "the conversation has ${prompt.len()} tokens, too many for a context of ${g.ctx}; --ctx makes it larger" }
+    }
+    s.asked += 1
+    s.conns[i].busy = true
+    s.jobs.push(Job {
+        fd: s.conns[i].fd,
+        label: Label { id: "chatcmpl-${s.started}-${s.asked}", model: s.options.name.clone(), created: seconds() },
+        limit: std.num.min(ask.max ?? s.options.max, g.ctx - prompt.len()),
+        prompt,
+        heat: ask.heat ?? s.options.heat,
+        // Without a seed, asking again gives another answer.
+        seed: ask.seed ?? s.options.seed.wrapping_add(s.asked - 1),
+        stream: ask.stream,
+        counts: ask.usage,
+        chunks: r.chunks,
+        keep: r.keep,
+        speech: Speech.new(ask.stops.clone()),
+    })
+}
+
+/// Answers a request at once, or puts it in line and returns none.
+priv fn Server.route(mut s: Server, g: Engine, t: Tokenizer, i: u64, r: Request) -> Option<std.bytes.Bytes> needs { Device, std.sys.Clock } fails { Refusal } {
+    let want = if r.path == "/v1/chat/completions" { "POST" } else if r.path == "/v1/models" || r.path == "/health" { "GET" } else { "" }
+    if want == "" { fail Refusal { status: 404, why: "there is nothing at ${r.path}" } }
+    if r.method != want { fail Refusal { status: 405, why: "${r.path} takes $want" } }
+    if r.path == "/health" {
+        let ok = std.bytes.Bytes.new()
+        ok.push_str("{\"status\":\"ok\"}")
+        return .Some(move ok)
+    }
+    if r.path == "/v1/models" { return .Some(models_json(s.options.name, s.started)) }
+    s.enqueue(g, t, i, r)?
+    .None
+}
+
+/// Handles the requests a client has sent in full, up to one that has to wait for the engine.
+priv fn Server.read_requests(mut s: Server, g: Engine, t: Tokenizer, i: u64) needs { Device, std.sys.Clock } {
+    while !s.conns[i].busy && !s.conns[i].last && !s.conns[i].inbox.is_empty() {
+        let r = try {
+            match read_request(s.conns[i].inbox)? {
+                .Whole(r) => r.clone()
+                .Partial(asks) => {
+                    if asks && !s.conns[i].invited {
+                        s.conns[i].outbox.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                        s.conns[i].invited = true
+                    }
+                    return
+                }
+            }
+        } catch {
+            e => {
+                push_answer(mut s.conns[i].outbox, e.status, refusal_json(e), false)
+                s.conns[i].last = true
+                return
+            }
+        }
+        try {
+            if s.route(g, t, i, r)? is .Some(json) { push_answer(mut s.conns[i].outbox, 200, json, r.keep) }
+        } catch {
+            e => push_answer(mut s.conns[i].outbox, e.status, refusal_json(e), r.keep)
+        }
+        s.conns[i].inbox.consume(r.end)
+        s.conns[i].invited = false
+        if !r.keep { s.conns[i].last = true }
+    }
+}
+
+/// Takes in every client that is waiting. When all places are taken, the longest connected client
+/// that is not waiting for anything makes room.
+priv fn Server.accept(mut s: Server, mut g: Engine, mut poll: std.sys.Poller, listener: std.os.Fd) needs { Device, Sockets } fails { GpuFault } {
+    while (try std.sys.Net.accept_nonblocking(listener)).ok() is .Some(client) {
+        let fd = std.os.into_raw(move client)
+        if s.conns.len() == MAX_CONNS {
+            for i in 0..MAX_CONNS {
+                if !s.conns[i].busy && s.conns[i].outbox.is_empty() { s.hang_up(mut g, mut poll, i)?; break }
+            }
+        }
+        let watched = s.conns.len() < MAX_CONNS && (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() + 1 }, std.sys.Interest.of(.Readable))).is_ok()
+        if watched { s.conns.push(Conn { fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }) } else { close_fd(fd) }
+    }
+}
+
+/// Shows a part of the first job's answer to its client, or keeps it for the end.
+priv fn Server.show(mut s: Server, i: u64, p: Part) {
+    if p.text.is_empty() { return }
+    if s.jobs[0].stream { push_event(mut s.conns[i].outbox, s.jobs[0].chunks, part_json(s.jobs[0].label, p)) }
+    else if p.thought { s.jobs[0].thoughts.push(p.text) }
+    else { s.jobs[0].text.push(p.text) }
+}
+
+/// Moves the first job on by one part of its prompt or one token.
+priv fn Server.work(mut s: Server, mut g: Engine, t: Tokenizer, mut poll: std.sys.Poller) needs { Device, std.tasks.Tasks, Sockets, std.sys.Clock, std.sys.Stdio } fails { GpuFault, ContextFull } {
+    let .Some(i) = s.find(s.jobs[0].fd) else { return }
+    let size = s.jobs[0].prompt.len()
+    if s.jobs[0].reused.is_none() {
+        // Keep the cache as far as the prompts agree. The last token has to be read again, for the
+        // scores that follow it.
+        let same: u64 = 0
+        while same < s.cached.len() && same + 1 < size && s.cached[same] == s.jobs[0].prompt[same] { same += 1 }
+        s.cached.truncate(same)
+        g.rewind(same)
+        g.heat = s.jobs[0].heat.to_f32()
+        g.seed = (s.jobs[0].seed & 0xFFFFFFFF).to_u32()
+        s.guesser = Guesser.new()
+        for id in s.jobs[0].prompt { s.guesser.push(id) }
+        s.jobs[0].reused = .Some(same)
+        s.jobs[0].began = std.perf.now_ns()
+        if s.jobs[0].stream {
+            open_events(mut s.conns[i].outbox, s.jobs[0].chunks, s.jobs[0].keep)
+            push_event(mut s.conns[i].outbox, s.jobs[0].chunks, first_json(s.jobs[0].label))
+        }
+    }
+    let token: u32 = 0
+    if g.pos < size {
+        let from = g.pos
+        let to = std.num.min(from + CHUNK, size)
+        token = g.prefill(s.jobs[0].prompt[from..to], false)?
+        for id in s.jobs[0].prompt[from..to] { s.cached.push(id) }
+        if to < size { s.flush(mut g, mut poll, i)?; return }
+        s.jobs[0].first = std.perf.now_ns()
+        s.stream = Stream.new(token, s.jobs[0].limit - 1, s.options.guess)
+        s.guesser.push(token)
+    } else {
+        token = g.next(mut s.stream, mut s.guesser)? ?? END_OF_TEXT
+    }
+    s.cached.push(token)
+    let reason = ""
+    if ends(token) { reason = "stop" }
+    else {
+        s.jobs[0].new += 1
+        let p = s.jobs[0].speech.push(token, t.text(token))
+        s.show(i, p)
+        if s.jobs[0].speech.stopped { reason = "stop" }
+        else if s.jobs[0].new == s.jobs[0].limit { reason = "length" }
+    }
+    if reason != "" { s.complete(mut g, i, reason)?; s.read_requests(g, t, i) }
+    s.flush(mut g, mut poll, i)?
+}
+
+/// Ends the first job's answer and frees the engine for the next one.
+priv fn Server.complete(mut s: Server, mut g: Engine, i: u64, reason: str) needs { Device, std.sys.Stdio } fails { GpuFault } {
+    let rest = s.jobs[0].speech.finish()
+    s.show(i, rest)
+    s.settle(mut g)?
+    let done = std.perf.now_ns()
+    let .Some(j) = (try s.jobs.remove(0)).ok() else { return }
+    let u = Counts { prompt: j.prompt.len(), reused: j.reused ?? 0, new: j.new }
+    if j.stream {
+        push_event(mut s.conns[i].outbox, j.chunks, last_json(j.label, reason))
+        if j.counts { push_event(mut s.conns[i].outbox, j.chunks, counts_json(j.label, u)) }
+        close_events(mut s.conns[i].outbox, j.chunks)
+        if !j.chunks { s.conns[i].last = true }
+    } else { push_answer(mut s.conns[i].outbox, 200, answer_json(j.label, j.thoughts, j.text, reason, u), j.keep) }
+    s.conns[i].busy = false
+    let speed = if u.new > 1 { ((u.new - 1).to_f64() * 1.0e9 / (done - j.first).to_f64()).to_u64() } else { 0 }
+    std.sys.Stdio.eprintln("[${j.label.id}: first token ${(j.first - j.began) / 1000000} ms for ${u.prompt} prompt tokens, ${u.reused} of them cached, then ${u.new} tokens at $speed tok/s]")
+}
+
+/// Serves until the GPU or the system fails.
+pub fn serve(mut g: Engine, t: Tokenizer, move options: ServeOptions) needs { Device, std.tasks.Tasks, Sockets, std.sys.Clock, std.sys.Stdio } fails { GpuFault, ContextFull, std.sys.IoError } {
+    let listener = std.sys.Net.listen(options.addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("${options.name} is at http://${options.addr.with_port(std.sys.Net.local_port(listener)?)}/v1. Control-C ends.")
+    let s = Server { options, started: seconds(), conns: [], jobs: [], asked: 0, cached: [], guesser: Guesser.new(), stream: Stream.new(0, 0, false) }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, if s.jobs.len() > 0 { .Some(0) } else { .None })?
+        for e in ready {
+            if e.token.raw == LISTENER { s.accept(mut g, mut poll, listener)?; continue }
+            let .Some(i) = s.find((e.token.raw - 1).to_i32()) else { continue }
+            match receive(s.conns[i].fd, mut s.conns[i].inbox) {
+                .Moved(_) => {
+                    if s.conns[i].ended { s.conns[i].inbox.clear() }
+                    if s.conns[i].inbox.len() > MAX_HEAD + MAX_BODY + READ { s.hang_up(mut g, mut poll, i)?; continue }
+                    s.read_requests(g, t, i)
+                }
+                .Later => {}
+                .Gone => { s.hang_up(mut g, mut poll, i)?; continue }
+            }
+            s.flush(mut g, mut poll, i)?
+        }
+        if s.jobs.len() > 0 { s.work(mut g, t, mut poll)? }
+    }
+}
