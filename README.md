@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-  <img src="assets/header-light.svg" width="600" alt="qwen3.blood">
-</picture>
+<img src="assets/header.svg" width="840" alt="qwen3.blood, drawn as veins. Below the name, two vessels labeled GPU and CPU join into one.">
 
 **One model. One Mac. Both processors.**
 
@@ -19,10 +16,7 @@ Runs Qwen3-1.7B on Apple silicon, with the GPU and the CPU's matrix unit working
 
 [Quick start](#quick-start) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Correctness](#correctness) · [Limits](#limits)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-dark.svg">
-  <img src="assets/benchmark-light.svg" width="840" alt="Median tokens per second. Reading 512 tokens: qwen3.blood 1115, BaseRT 895, llama.cpp 839, MLX 819. Writing with an empty context: 100, 94, 79, 92. Writing after 512 tokens: 95, 91, 75, 85.">
-</picture>
+<img src="assets/benchmark.svg" width="840" alt="Median tokens per second. Reading 512 tokens: qwen3.blood 1115, BaseRT 895, llama.cpp 839, MLX 819. Writing with an empty context: 100, 94, 79, 92. Writing after 512 tokens: 95, 91, 75, 85.">
 
 </div>
 

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 272" width="1000" height="272" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img">
+<title>Tokens per second when reading 512 tokens, writing, and writing after 512 tokens: qwen3.blood 1115, 100, 95; BaseRT 895, 94, 91; llama.cpp 839, 79, 75; MLX 819, 92, 85</title>
+<style>.cells { animation: flow 1.6s linear infinite } @keyframes flow { to { stroke-dashoffset: -40 } } @media (prefers-reduced-motion: reduce) { .cells { animation: none } }</style>
+<defs><linearGradient id="room" x2="1" y2="1"><stop stop-color="#2a0912"/><stop offset="1" stop-color="#12050a"/></linearGradient></defs>
+<rect width="1000" height="272" rx="22" fill="url(#room)"/>
+<text x="28" y="81" font-size="16" fill="#fff1ec" font-weight="700">qwen3.blood</text>
+<text x="28" y="119" font-size="16" fill="#c9a5a8">BaseRT</text>
+<text x="28" y="157" font-size="16" fill="#c9a5a8">llama.cpp</text>
+<text x="28" y="195" font-size="16" fill="#c9a5a8">MLX</text>
+<text x="154" y="40" font-size="16" font-weight="600" fill="#fff1ec">Reading 512 tokens</text>
+<path d="M161,76H347.0" stroke-linecap="round" stroke="#e8283f" stroke-width="14"/>
+<path d="M161,76H347.0" stroke-linecap="round" class="cells" stroke="#ffd9d2" stroke-width="6" stroke-dasharray="0 40"/>
+<text x="363.0" y="81" font-size="16" fill="#fff1ec" font-weight="700">1115</text>
+<path d="M161,114H307.6" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="323.6" y="119" font-size="16" fill="#fff1ec">895</text>
+<path d="M161,152H297.4" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="313.4" y="157" font-size="16" fill="#fff1ec">839</text>
+<path d="M161,190H293.9" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="309.9" y="195" font-size="16" fill="#fff1ec">819</text>
+<text x="434" y="40" font-size="16" font-weight="600" fill="#fff1ec">Writing, empty context</text>
+<path d="M441,76H627.0" stroke-linecap="round" stroke="#e8283f" stroke-width="14"/>
+<path d="M441,76H627.0" stroke-linecap="round" class="cells" stroke="#ffd9d2" stroke-width="6" stroke-dasharray="0 40"/>
+<text x="643.0" y="81" font-size="16" fill="#fff1ec" font-weight="700">100</text>
+<path d="M441,114H613.9" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="629.9" y="119" font-size="16" fill="#fff1ec">94</text>
+<path d="M441,152H584.2" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="600.2" y="157" font-size="16" fill="#fff1ec">79</text>
+<path d="M441,190H610.3" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="626.3" y="195" font-size="16" fill="#fff1ec">92</text>
+<text x="714" y="40" font-size="16" font-weight="600" fill="#fff1ec">Writing after 512 tokens</text>
+<path d="M721,76H907.0" stroke-linecap="round" stroke="#e8283f" stroke-width="14"/>
+<path d="M721,76H907.0" stroke-linecap="round" class="cells" stroke="#ffd9d2" stroke-width="6" stroke-dasharray="0 40"/>
+<text x="923.0" y="81" font-size="16" fill="#fff1ec" font-weight="700">95</text>
+<path d="M721,114H899.0" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="915.0" y="119" font-size="16" fill="#fff1ec">91</text>
+<path d="M721,152H865.9" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="881.9" y="157" font-size="16" fill="#fff1ec">75</text>
+<path d="M721,190H887.3" stroke-linecap="round" stroke="#6b4a50" stroke-width="14"/>
+<text x="903.3" y="195" font-size="16" fill="#fff1ec">85</text>
+<text x="28" y="252" font-size="13" fill="#c9a5a8">Median tokens per second over 4 rounds, higher is better. MacBook Air, base M4, on battery.</text></svg>
