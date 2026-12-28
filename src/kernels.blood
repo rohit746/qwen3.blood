@@ -20,6 +20,7 @@ struct Shape {
   uint vocab, slot, rows;       // rows: row stride of a prefill output
   uint flag, seed;              // flag: score keeps the logits, add_norm adds y first
   float theta, eps, heat;       // heat: sampling temperature, 0 for the best token
+  uint stride, span;            // tiles from one row block to the next; tokens per row of a plate
 };
 
 constant float MINUS_RECIP[16] = {0, -1.f, -1/2.f, -1/3.f, -1/4.f, -1/5.f, -1/6.f, -1/7.f, -1/8.f,
@@ -323,7 +324,7 @@ kernel void wide(device const uint4 *w [[buffer(0)]], constant Shape &s [[buffer
   const bool busy = token < s.count;
   half8x8 part[RB][TB]; float2 sum[RB][TB];
   UNROLL for (uint r = 0; r < RB; r++) { UNROLL for (uint t = 0; t < TB; t++) { part[r][t] = half8x8(0.h); sum[r][t] = 0; } }
-  device const uint4 *tile = w + (ulong)(block + sg) * s.tiles * TILE;
+  device const uint4 *tile = w + (ulong)(block + sg) * s.stride * TILE;
   for (uint c = 0; c < s.tiles; c++, tile += TILE) {
     unpack(tile, s.base, lane, mem + sg * 8 * 256);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -466,25 +467,41 @@ kernel void attend_many(constant Shape &s [[buffer(1)]], device const float *q [
   }
 }
 
-// h += y (when flagged), then the layer norm of h in half for the GPU and float for the CPU.
+// The Neural Engine's memory, a plate, is by channel: `span` halves, one for each token, for every channel.
+// Its output is a part of a sum that the GPU's y holds the rest of.
+constant uint FROM_Y = 1, FROM_PLATE = 2, TO_PLATE = 4;
+inline float4 plate_at(device const half *plate, uint span, uint token, uint c) {
+  device const half *p = plate + c * 4 * span + token;
+  return float4(p[0], p[span], p[2 * span], p[3 * span]);
+}
+
+// h += y and the plate (when flagged), then the layer norm of h in half for the GPU, in float for the
+// CPU and by channel for the Neural Engine (when flagged).
 kernel void add_norm(constant Shape &s [[buffer(1)]], device float *h [[buffer(2)]], device const float *norm [[buffer(3)]],
                      device const float *y [[buffer(4)]], device half *x [[buffer(5)]], device float *xf [[buffer(6)]],
+                     device const half *plate_y [[buffer(7)]], device half *plate_x [[buffer(8)]],
                      uint token [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
   const uint cols = s.tiles * 256;
   device float4 *row = (device float4 *)(h + token * cols);
   float square = 0;
-  if (s.flag) for (uint c = i; c < cols / 4; c += 32) row[c] += ((device const float4 *)(y + token * cols))[c];
+  if (s.flag & FROM_Y) for (uint c = i; c < cols / 4; c += 32) row[c] += ((device const float4 *)(y + token * cols))[c];
+  if (s.flag & FROM_PLATE) for (uint c = i; c < cols / 4; c += 32) row[c] += plate_at(plate_y, s.span, token, c);
   for (uint c = i; c < cols / 4; c += 32) square += dot(row[c], row[c]);
   const float r = rsqrt(simd_sum(square) / float(cols) + s.eps);
   for (uint c = i; c < cols / 4; c += 32) {
     const float4 v = row[c] * ((device const float4 *)norm)[c] * r;
     ((device half4 *)(x + token * cols))[c] = half4(v);
     ((device float4 *)(xf + token * cols))[c] = v;
+    if (s.flag & TO_PLATE) UNROLL for (uint j = 0; j < 4; j++) plate_x[(c * 4 + j) * s.span + token] = half(v[j]);
   }
 }
 
-// h += y alone, after the last matrix of the last layer in a chunk.
-kernel void add(device float4 *h [[buffer(2)]], device const float4 *y [[buffer(4)]], uint i [[thread_position_in_grid]]) { h[i] += y[i]; }
+// The sums of add_norm alone, after the last matrix of the last layer in a chunk.
+kernel void add(constant Shape &s [[buffer(1)]], device float4 *h [[buffer(2)]], device const float4 *y [[buffer(4)]],
+                device const half *plate_y [[buffer(7)]], uint i [[thread_position_in_grid]]) {
+  h[i] += y[i];
+  if (s.flag & FROM_PLATE) h[i] += plate_at(plate_y, s.span, i / (s.tiles * 64), i % (s.tiles * 64));
+}
 
 // Splits a prefill QKV output into heads: norms, rotary positions, cache writes.
 kernel void split_heads(constant Shape &s [[buffer(1)]], device const float *y [[buffer(3)]], device const float *head_norm [[buffer(4)]],

@@ -1,0 +1,98 @@
+/// The Neural Engine, reached through Core ML, from and to memory it shares with the GPU.
+namespace engine.coreml
+
+/// `MLComputeUnitsCPUAndNeuralEngine`.
+const UNITS: i64 = 3
+/// `kCVPixelFormatType_OneComponent16Half`.
+const HALF: u32 = 0x4C303068
+
+pub extern service CoreMl {
+    @objc_class("NSString") fn string_class() -> engine.metal.Obj
+    @objc("stringWithUTF8String:") fn string(cls: engine.metal.Obj, s: std.ffi.CStr) -> engine.metal.Obj
+    @objc_class("NSURL") fn url_class() -> engine.metal.Obj
+    @objc("fileURLWithPath:") fn file_url(cls: engine.metal.Obj, path: engine.metal.Obj) -> engine.metal.Obj
+    @objc_class("NSNumber") fn number_class() -> engine.metal.Obj
+    @objc("numberWithUnsignedLong:") fn number(cls: engine.metal.Obj, n: u64) -> engine.metal.Obj
+    @objc_class("NSMutableArray") fn array_class() -> engine.metal.Obj
+    @objc("addObject:") fn add(a: engine.metal.Obj, o: engine.metal.Obj)
+    @objc_class("NSDictionary") fn dictionary_class() -> engine.metal.Obj
+    @objc("dictionaryWithObject:forKey:") fn dictionary(cls: engine.metal.Obj, value: engine.metal.Obj, key: engine.metal.Obj) -> engine.metal.Obj
+    @objc("new") fn new(cls: engine.metal.Obj) -> engine.metal.Obj
+    @objc("alloc") fn alloc(cls: engine.metal.Obj) -> engine.metal.Obj
+
+    @objc_class("MLModelConfiguration") fn configuration_class() -> engine.metal.Obj
+    @objc("setComputeUnits:") fn set_units(c: engine.metal.Obj, units: i64)
+    @objc_class("MLModel") fn model_class() -> engine.metal.Obj
+    @objc("modelWithContentsOfURL:configuration:error:") fn load(cls: engine.metal.Obj, url: engine.metal.Obj, c: engine.metal.Obj, err: Option<engine.metal.Obj>) -> Option<engine.metal.Obj>
+    @objc_class("MLMultiArray") fn multi_class() -> engine.metal.Obj
+    @objc("initWithPixelBuffer:shape:") fn init_multi(a: engine.metal.Obj, pixels: u64, shape: engine.metal.Obj) -> Option<engine.metal.Obj>
+    @objc_class("MLDictionaryFeatureProvider") fn provider_class() -> engine.metal.Obj
+    @objc("initWithDictionary:error:") fn init_provider(p: engine.metal.Obj, d: engine.metal.Obj, err: Option<engine.metal.Obj>) -> Option<engine.metal.Obj>
+    @objc_class("MLPredictionOptions") fn options_class() -> engine.metal.Obj
+    @objc("setOutputBackings:") fn set_backings(o: engine.metal.Obj, d: engine.metal.Obj)
+    @objc("predictionFromFeatures:options:error:") fn predict(m: engine.metal.Obj, input: engine.metal.Obj, options: engine.metal.Obj, err: Option<engine.metal.Obj>) -> Option<engine.metal.Obj>
+
+    fn new_pixels(allocator: u64, width: u64, height: u64, format: u32, attributes: engine.metal.Obj, @ptr mut out: [u64]) -> i32 = "CVPixelBufferCreate"
+    fn lock_pixels(p: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    fn pixels(p: u64) -> std.ffi.MutPtr<u8> = "CVPixelBufferGetBaseAddress"
+    fn stride(p: u64) -> u64 = "CVPixelBufferGetBytesPerRow"
+}
+
+/// Halves that Core ML and the GPU share: one row of `tokens` for every channel.
+@derive(Copy)
+pub struct Plate { pub b: engine.metal.Obj, array: engine.metal.Obj }
+
+/// What a model reads and where its result goes.
+@derive(Copy)
+pub struct Call { input: engine.metal.Obj, options: engine.metal.Obj }
+
+priv fn text(s: str) -> engine.metal.Obj needs { CoreMl } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => return CoreMl.string_class() }
+        CoreMl.string(CoreMl.string_class(), c)
+    }
+}
+
+/// A new plate, or none when Core ML has other ideas about its layout.
+pub fn plate(d: engine.metal.Obj, channels: u64, tokens: u64) -> Option<Plate> needs { CoreMl, engine.metal.Mtl } {
+    let pool = engine.metal.Mtl.pool_push()
+    defer engine.metal.Mtl.pool_pop(pool)
+    let out: [u64; 1] = [0]
+    let surface = CoreMl.dictionary(CoreMl.dictionary_class(), CoreMl.new(CoreMl.dictionary_class()), text("IOSurfaceProperties"))
+    if CoreMl.new_pixels(0, tokens, channels, HALF, surface, mut out) != 0 { return .None }
+    let _ = CoreMl.lock_pixels(out[0], 0)
+    if CoreMl.stride(out[0]) != tokens * 2 { return .None }
+    let shape = CoreMl.new(CoreMl.array_class())
+    for n in [1u64, channels, 1, tokens] { CoreMl.add(shape, CoreMl.number(CoreMl.number_class(), n)) }
+    let .Some(a) = CoreMl.init_multi(CoreMl.alloc(CoreMl.multi_class()), out[0], shape) else { return .None }
+    let .Some(b) = engine.metal.Mtl.wrap_memory(d, CoreMl.pixels(out[0]), (channels * tokens * 2 + 16383) / 16384 * 16384, 0, .None) else { return .None }
+    .Some(Plate { b, array: a })
+}
+
+/// A call that reads `x` and writes `y`.
+pub fn call(x: Plate, y: Plate) -> Option<Call> needs { CoreMl, engine.metal.Mtl } {
+    let pool = engine.metal.Mtl.pool_push()
+    defer engine.metal.Mtl.pool_pop(pool)
+    let .Some(input) = CoreMl.init_provider(CoreMl.alloc(CoreMl.provider_class()), CoreMl.dictionary(CoreMl.dictionary_class(), x.array, text("x")), .None) else { return .None }
+    let options = CoreMl.new(CoreMl.options_class())
+    CoreMl.set_backings(options, CoreMl.dictionary(CoreMl.dictionary_class(), y.array, text("y")))
+    .Some(Call { input, options })
+}
+
+/// Loads the compiled model at `path`, or returns none.
+pub fn load(path: str) -> Option<engine.metal.Obj> needs { CoreMl, engine.metal.Mtl } {
+    let pool = engine.metal.Mtl.pool_push()
+    defer engine.metal.Mtl.pool_pop(pool)
+    let c = CoreMl.new(CoreMl.configuration_class())
+    CoreMl.set_units(c, UNITS)
+    let .Some(m) = CoreMl.load(CoreMl.model_class(), CoreMl.file_url(CoreMl.url_class(), text(path)), c, .None) else { return .None }
+    .Some(engine.metal.Mtl.retain(m))
+}
+
+/// Runs `m` and waits for its result. False when Core ML failed.
+pub fn run(m: engine.metal.Obj, c: Call) -> bool needs { CoreMl, engine.metal.Mtl } {
+    let pool = engine.metal.Mtl.pool_push()
+    let ok = CoreMl.predict(m, c.input, c.options, .None).is_some()
+    engine.metal.Mtl.pool_pop(pool)
+    ok
+}

@@ -356,7 +356,7 @@ priv fn Server.work(mut s: Server, mut g: Engine, t: Tokenizer, mut poll: std.sy
     let token: u32 = 0
     if g.pos < size {
         let from = g.pos
-        let to = std.num.min(from + CHUNK, size)
+        let to = from + g.chunk(size - from)
         token = g.prefill(s.jobs[0].prompt[from..to], false)?
         for id in s.jobs[0].prompt[from..to] { s.cached.push(id) }
         if to < size { s.flush(mut g, mut poll, i)?; return }

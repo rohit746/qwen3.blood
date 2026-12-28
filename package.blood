@@ -10,7 +10,7 @@ Package {
             "NSString",
             "*",
         ]
-        macos: Link { frameworks: ["Foundation", "Metal", "Accelerate"] }
+        macos: Link { frameworks: ["Foundation", "Metal", "Accelerate", "CoreML", "CoreVideo"] }
     }
     deps: []
 }

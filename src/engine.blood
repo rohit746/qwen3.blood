@@ -91,6 +91,10 @@ pub struct Engine {
     k: Kernels
     b: Buffers
     slot: u64
+    neural: Option<Neural>
+    /// When to use the Neural Engine again, and how long to leave it alone after the next slow chunk.
+    resume: u64
+    pause: u64
 }
 
 priv fn buffer(d: engine.metal.Obj, bytes: u64) -> engine.metal.Obj needs { engine.metal.Mtl } fails { engine.metal.MetalError } {
@@ -147,7 +151,7 @@ pub fn Engine.open(file: [u8], ctx: u64) -> Engine from { file } needs { engine.
         tops: buffer(d, c.vocab / 32 * WIDTHS[WIDTHS.len() - 1] * 16)?,
         picked: buffer(d, WIDTHS[WIDTHS.len() - 1] * 8)?,
     }
-    Engine { config: c, ctx, pos: 0, file, share: 0.33, heat: 0.0, seed: 1, mats, device: d, queue: engine.metal.Mtl.new_queue(d), event: engine.metal.Mtl.new_event(d), ticket: 0, k, b, slot: 0 }
+    Engine { config: c, ctx, pos: 0, file, share: 0.33, heat: 0.0, seed: 1, mats, device: d, queue: engine.metal.Mtl.new_queue(d), event: engine.metal.Mtl.new_event(d), ticket: 0, k, b, slot: 0, neural: .None, resume: 0, pause: PAUSE }
 }
 
 /// One buffer argument: the buffer, a byte offset into it and its slot in the kernel's signature.
@@ -159,7 +163,7 @@ priv fn arg(b: engine.metal.Obj, at: u64, slot: u64) -> Arg { Arg { b, at, slot 
 /// Encodes one dispatch of `groups` threadgroups of `threads` threads.
 priv fn run(e: engine.metal.Obj, kernel: engine.metal.Obj, s: engine.metal.Shape, args: [Arg], groups: (u64, u64), threads: u64) needs { engine.metal.Mtl } {
     engine.metal.Mtl.set_pipeline(e, kernel)
-    engine.metal.Mtl.set_shape(e, s, 60, 1)
+    engine.metal.Mtl.set_shape(e, s, 68, 1)
     for a in args { engine.metal.Mtl.set_buffer(e, a.b, a.at, a.slot) }
     engine.metal.Mtl.dispatch(e, engine.metal.Size { w: groups.0, h: groups.1, d: 1 }, engine.metal.Size { w: threads, h: 1, d: 1 })
 }
@@ -170,6 +174,7 @@ priv fn Engine.shape(g: Engine, m: Mat, pos: u64, count: u64) -> engine.metal.Sh
         ctx: g.ctx.to_u32(), heads: g.config.heads.to_u32(), kv_heads: g.config.kv_heads.to_u32(),
         vocab: g.config.vocab.to_u32(), slot: g.slot.to_u32(), rows: g.config.hidden.to_u32(), flag: 0, seed: g.seed,
         theta: g.config.theta.to_f32(), eps: g.config.eps.to_f32(), heat: g.heat,
+        stride: m.tiles.to_u32(), span: SPAN.to_u32(),
     }
 }
 
@@ -220,11 +225,67 @@ priv fn Engine.encode_score(g: Engine, e: engine.metal.Obj, wi: u64, row: u64, p
 /// Row blocks of `m` the GPU multiplies when the CPU takes `share` of the rows.
 priv fn gpu_blocks(m: Mat, share: f64) -> u64 { (m.blocks.to_f64() * (1.0 - share) / 4.0).round().to_u64() * 4 }
 
+/// Neurons of every feed-forward part that go to the Neural Engine; the GPU does the others meanwhile.
+const NEURONS: u64 = 4864
+/// Tokens in one of its passes. Its models are built for this size alone, because the system keeps a
+/// compiled copy of the weights for every size.
+const SPAN: u64 = 256
+/// Fewer tokens than this leave too much of a pass empty.
+const NEURAL_MIN: u64 = 160
+/// Other programs can slow the Neural Engine down several times over. When its passes for one chunk take
+/// longer than this together, the GPU and the CPU are faster without it.
+const TOO_SLOW: u64 = 180000000
+/// How long it is then left alone, in nanoseconds: twice as long after every failed try, up to a limit.
+const PAUSE: u64 = 5000000000
+const PAUSE_MAX: u64 = 160000000000
+
+/// The memory a pass of the Neural Engine shares with the GPU.
+@derive(Copy)
+priv struct Desk { x: engine.coreml.Plate, y: engine.coreml.Plate, call: engine.coreml.Call }
+
+/// The Neural Engine's models, one per layer.
+priv struct Neural { models: Vec<engine.metal.Obj>, desk: Desk }
+
+/// Loads the Neural Engine's models from `dir`. False when one is missing or does not load; the GPU and
+/// the CPU then do all the work.
+pub fn Engine.load_neural(mut g: Engine, dir: str) -> bool needs { engine.metal.Mtl, engine.coreml.CoreMl } {
+    let .Some(x) = engine.coreml.plate(g.device, g.config.hidden, SPAN) else { return false }
+    let .Some(y) = engine.coreml.plate(g.device, g.config.hidden, SPAN) else { return false }
+    let .Some(call) = engine.coreml.call(x, y) else { return false }
+    let n = Neural { models: [], desk: Desk { x, y, call } }
+    for l in 0..g.config.layers {
+        let .Some(m) = engine.coreml.load("$dir/ff$l.mlmodelc") else { return false }
+        n.models.push(m)
+    }
+    g.neural = .Some(move n)
+    true
+}
+
+/// The Neural Engine's memory if it should help with the next `n` tokens.
+priv fn Engine.neural_desk(g: Engine, n: u64) -> Option<Desk> {
+    let .Some(ne) = g.neural else { return .None }
+    if n < NEURAL_MIN || n > SPAN || g.share == 0.0 || std.perf.now_ns() < g.resume { return .None }
+    .Some(ne.desk)
+}
+
+/// How many of the `left` prompt tokens to read next.
+pub fn Engine.chunk(g: Engine, left: u64) -> u64 {
+    let n = std.num.min(left, SPAN)
+    if g.neural_desk(n).is_some() { n } else { std.num.min(left, CHUNK) }
+}
+
 /// The matrix passes of a prefill chunk, `4 * layers` of them, each split between the two
 /// processors. For pass `i` the GPU signals `ticket + 2i + 1` once the input is ready and waits
 /// for `ticket + 2i + 2` before using the output.
 @derive(Copy)
-priv struct Split { cb: engine.metal.Obj, share: f64, ticket: u64, tokens: u64 }
+priv struct Split {
+    cb: engine.metal.Obj
+    share: f64
+    ticket: u64
+    tokens: u64
+    /// Set when the Neural Engine takes most of the feed-forward passes.
+    desk: Option<Desk>
+}
 
 /// The shape for `tokens` tokens, as an index into `GRIPS`.
 priv fn grip(tokens: u64) -> u64 {
@@ -260,6 +321,30 @@ priv fn Engine.wide_pass(g: Engine, sp: Split, e: engine.metal.Obj, pass: u64, s
     next
 }
 
+/// Encodes the GPU's neurons of layer `l`'s feed-forward part, while the Neural Engine does the others,
+/// and returns the encoder to go on with.
+priv fn Engine.beside_neural(g: Engine, sp: Split, e: engine.metal.Obj, l: u64) -> engine.metal.Obj needs { engine.metal.Mtl } {
+    let b = g.b
+    let pass = l * 4 + 2
+    let (u, d) = (g.mats[3 + l * 4], g.mats[4 + l * 4])
+    let left = g.config.ffn - NEURONS
+    engine.metal.Mtl.end_encoding(e)
+    engine.metal.Mtl.signal(sp.cb, g.event, sp.ticket + 2 * pass + 1)
+    let own = engine.metal.Mtl.compute_encoder(sp.cb, 0)
+    run_wide(own, g.k.wide, engine.metal.Shape { rows: (2 * left).to_u32(), ..g.shape(u, g.pos, sp.tokens) }, [arg(b.weights, u.offset + NEURONS / 4 * u.tiles * TILE, 0), arg(b.x, 0, 2), arg(b.y, 0, 3)], left / 4, sp.tokens)
+    run(own, g.k.activate, g.shape(u, g.pos, sp.tokens), [arg(b.y, 0, 3), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (left / 256 * sp.tokens, 1), 64)
+    run_wide(own, g.k.wide, engine.metal.Shape { tiles: (left / 256).to_u32(), ..g.shape(d, g.pos, sp.tokens) }, [arg(b.weights, d.offset + NEURONS / 256 * TILE, 0), arg(b.x, 0, 2), arg(b.y, 0, 3)], d.blocks, sp.tokens)
+    engine.metal.Mtl.end_encoding(own)
+    engine.metal.Mtl.wait_for(sp.cb, g.event, sp.ticket + 2 * pass + 2)
+    let next = engine.metal.Mtl.compute_encoder(sp.cb, 0)
+    next
+}
+
+/// Flags of `add_norm` and `add`; see the kernels.
+const FROM_Y: u32 = 1
+const FROM_PLATE: u32 = 2
+const TO_PLATE: u32 = 4
+
 /// Which tokens of a prefill chunk get scores: none, the last one, or all of them.
 @derive(Copy)
 priv enum Scored { None, Last { keep_logits: bool }, All }
@@ -270,13 +355,16 @@ priv fn Engine.encode_prefill(g: Engine, sp: Split, n: u64, scored: Scored) need
     let b = g.b
     let w = b.weights
     let pos = g.pos
+    // Without the Neural Engine nothing touches its memory, but the kernels want a buffer.
+    let (px, py) = if sp.desk is .Some(k) { (k.x.b, k.y.b) } else { (b.x, b.x) }
+    let (after_ff, to_ff) = if sp.desk.is_some() { (FROM_Y | FROM_PLATE, FROM_Y | TO_PLATE) } else { (FROM_Y, FROM_Y) }
     let e = engine.metal.Mtl.compute_encoder(sp.cb, 0)
     run(e, g.k.embed, g.shape(g.mats[0], pos, n), [arg(w, g.mats[0].offset, 0), arg(b.tokens, TOKEN_RING * 4, 2), arg(b.h, 0, 3)], (c.hidden / 256, n), 256)
     for l in 0..c.layers {
         let norms = g.norms(l)
         let cache = g.cache_at(l)
         let s = g.shape(g.mats[1 + l * 4], pos, n)
-        run(e, g.k.add_norm, engine.metal.Shape { flag: if l > 0 { 1 } else { 0 }, ..s }, [arg(b.h, 0, 2), arg(w, norms, 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (n, 1), 32)
+        run(e, g.k.add_norm, engine.metal.Shape { flag: if l > 0 { after_ff } else { 0 }, ..s }, [arg(b.h, 0, 2), arg(w, norms, 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6), arg(py, 0, 7), arg(px, 0, 8)], (n, 1), 32)
         let heads = engine.metal.Shape { rows: c.qkv_rows().to_u32(), ..s }
         e = g.wide_pass(sp, e, l * 4, heads)
         run(e, g.k.split_heads, heads, [arg(b.y, 0, 3), arg(w, norms + 2 * c.hidden * 4, 4), arg(b.q, 0, 5), arg(b.keys, cache, 6), arg(b.values, cache, 7)], (c.heads + 2 * c.kv_heads, n), 32)
@@ -284,20 +372,22 @@ priv fn Engine.encode_prefill(g: Engine, sp: Split, n: u64, scored: Scored) need
         run(e, g.k.attend_many, s, [arg(b.q, 0, 5), arg(b.keys, cache, 6), arg(b.values, cache, 7), arg(b.x, 0, 8)], (c.heads, (n + 31) / 32), 128)
         if sp.share > 0.0 { run(e, g.k.widen, s, [arg(b.x, 0, 5), arg(b.xf, 0, 6)], (c.hidden / 256 * n, 1), 64) }
         e = g.wide_pass(sp, e, l * 4 + 1, g.shape(g.mats[2 + l * 4], pos, n))
-        run(e, g.k.add_norm, engine.metal.Shape { flag: 1, ..s }, [arg(b.h, 0, 2), arg(w, norms + c.hidden * 4, 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (n, 1), 32)
+        run(e, g.k.add_norm, engine.metal.Shape { flag: to_ff, ..s }, [arg(b.h, 0, 2), arg(w, norms + c.hidden * 4, 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6), arg(py, 0, 7), arg(px, 0, 8)], (n, 1), 32)
+        if sp.desk.is_some() { e = g.beside_neural(sp, e, l); continue }
         e = g.wide_pass(sp, e, l * 4 + 2, engine.metal.Shape { rows: (2 * c.ffn).to_u32(), ..g.shape(g.mats[3 + l * 4], pos, n) })
         run(e, g.k.activate, s, [arg(b.y, 0, 3), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (c.ffn / 256 * n, 1), 64)
         e = g.wide_pass(sp, e, l * 4 + 3, g.shape(g.mats[4 + l * 4], pos, n))
     }
     let m = g.mats[0]
+    let sum = engine.metal.Shape { flag: after_ff, ..g.shape(m, pos, n) }
     match scored {
-        .None => run(e, g.k.add, g.shape(m, pos, n), [arg(b.h, 0, 2), arg(b.y, 0, 4)], (c.hidden / 256 * n, 1), 64)
+        .None => run(e, g.k.add, sum, [arg(b.h, 0, 2), arg(b.y, 0, 4), arg(py, 0, 7)], (c.hidden / 256 * n, 1), 64)
         .Last(keep_logits) => {
-            run(e, g.k.add, g.shape(m, pos, n), [arg(b.h, 0, 2), arg(b.y, 0, 4)], (c.hidden / 256 * n, 1), 64)
+            run(e, g.k.add, sum, [arg(b.h, 0, 2), arg(b.y, 0, 4), arg(py, 0, 7)], (c.hidden / 256 * n, 1), 64)
             g.encode_score(e, 0, n - 1, pos + n - 1, 0, keep_logits)
         }
         .All => {
-            run(e, g.k.add_norm, engine.metal.Shape { flag: 1, ..g.shape(m, pos, n) }, [arg(b.h, 0, 2), arg(w, g.norms(c.layers), 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6)], (n, 1), 32)
+            run(e, g.k.add_norm, sum, [arg(b.h, 0, 2), arg(w, g.norms(c.layers), 3), arg(b.y, 0, 4), arg(b.x, 0, 5), arg(b.xf, 0, 6), arg(py, 0, 7), arg(px, 0, 8)], (n, 1), 32)
             run_wide(e, g.k.rank, g.shape(m, pos, n), [arg(w, m.offset, 0), arg(b.x, 0, 2), arg(b.y, 0, 3), arg(b.tops, 0, 4)], m.blocks, n)
             run(e, g.k.pick, engine.metal.Shape { tiles: (m.blocks / GRIPS[grip(n)].blocks).to_u32(), ..g.shape(m, pos, n) }, [arg(b.tops, 0, 4), arg(b.picked, 0, 5)], (n, 1), 32)
         }
@@ -305,25 +395,42 @@ priv fn Engine.encode_prefill(g: Engine, sp: Split, n: u64, scored: Scored) need
     engine.metal.Mtl.end_encoding(e)
 }
 
-/// The CPU's side of a chunk: its rows of every matrix pass, handing over at each one.
-priv fn Engine.work_along(g: Engine, sp: Split, n: u64) needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } {
+/// The CPU's side of a chunk: its rows of every matrix pass, handing over at each one, and the calls to
+/// the Neural Engine in place of the feed-forward passes. Returns how long those took, or none when one
+/// failed, which spoils the chunk.
+priv fn Engine.work_along(g: Engine, sp: Split, n: u64) -> Option<u64> needs { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.tasks.Tasks, std.Unsafe } {
     let x = std.ffi.MutPtr.from_raw<f32>(engine.metal.Mtl.contents(g.b.xf).raw())
     let y = std.ffi.MutPtr.from_raw<f32>(engine.metal.Mtl.contents(g.b.y).raw())
-    let at: u64 = 0
     // Set when the GPU gives up; the caller reports it once this returns.
     let dead = false
-    multiply_pieces(g.file, pieces(g.mats, sp.share)) { r =>
-        if r.piece.first == gpu_blocks(r.piece.m, sp.share) {
-            while !dead && engine.metal.Mtl.event_value(g.event) < sp.ticket + 2 * at + 1 {
-                if engine.metal.Mtl.status(sp.cb) == FAILED { dead = true }
-            }
-        }
+    let failed = false
+    let spent: u64 = 0
+    let plan = pieces(g.mats, sp.share)
+    if sp.desk.is_some() { plan.retain { p => p.stage % 4 < 2 } }
+    multiply_pieces(g.file, plan) { r =>
+        let pass = r.piece.stage
+        if r.piece.first == gpu_blocks(r.piece.m, sp.share) { dead = dead || !g.await_gpu(sp, pass) }
         if !dead { multiply_piece(r, n, x, y, r.piece.m.rows()) }
         if r.piece.first + r.piece.blocks == r.piece.m.blocks {
-            engine.metal.Mtl.set_event(g.event, sp.ticket + 2 * at + 2)
-            at += 1
+            engine.metal.Mtl.set_event(g.event, sp.ticket + 2 * pass + 2)
+            if pass % 4 == 1 && sp.desk is .Some(k) && g.neural is .Some(ne) {
+                dead = dead || !g.await_gpu(sp, pass + 1)
+                let t0 = std.perf.now_ns()
+                if !dead && !failed { failed = !engine.coreml.run(ne.models[pass / 4], k.call) }
+                spent += std.perf.now_ns() - t0
+                engine.metal.Mtl.set_event(g.event, sp.ticket + 2 * pass + 4)
+            }
         }
     }
+    if failed { .None } else { .Some(spent) }
+}
+
+/// Waits until the GPU has made the input of pass `pass`. False when it has failed.
+priv fn Engine.await_gpu(g: Engine, sp: Split, pass: u64) -> bool needs { engine.metal.Mtl } {
+    while engine.metal.Mtl.event_value(g.event) < sp.ticket + 2 * pass + 1 {
+        if engine.metal.Mtl.status(sp.cb) == FAILED { return false }
+    }
+    true
 }
 
 /// The GPU stopped before finishing a pass.
@@ -349,11 +456,11 @@ priv fn Engine.token_at(g: Engine, at: u64) -> u32 needs { engine.metal.Mtl, std
 }
 
 /// Runs the prompt through the model and returns the first token of the reply.
-pub fn Engine.prefill(mut g: Engine, prompt: [u32], keep_logits: bool) -> u32 needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
+pub fn Engine.prefill(mut g: Engine, prompt: [u32], keep_logits: bool) -> u32 needs { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
     if prompt.len() == 0 || g.pos + prompt.len() >= g.ctx { fail ContextFull { capacity: g.ctx } }
     let done: u64 = 0
     while done < prompt.len() {
-        let n = std.num.min(CHUNK, prompt.len() - done)
+        let n = g.chunk(prompt.len() - done)
         g.read_chunk(prompt[done..done + n], if done + n == prompt.len() { .Last(keep_logits) } else { .None })?
         g.pos += n
         done += n
@@ -362,22 +469,34 @@ pub fn Engine.prefill(mut g: Engine, prompt: [u32], keep_logits: bool) -> u32 ne
 }
 
 /// Runs up to `CHUNK` tokens after those in the cache through the prefill kernels, without moving `pos`.
-priv fn Engine.read_chunk(mut g: Engine, ids: [u32], scored: Scored) needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault } {
+priv fn Engine.read_chunk(mut g: Engine, ids: [u32], scored: Scored) needs { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault } {
     let n = ids.len()
     for i in 0..n { g.put_token(TOKEN_RING + i, ids[i]) }
     let pool = engine.metal.Mtl.pool_push()
     let cb = engine.metal.Mtl.retain(engine.metal.Mtl.command_buffer(g.queue))
     // `choose` clears the slot that is used eight passes later, so a pass without it must not take one.
     if scored is .Last(_) { g.slot = (g.slot + 1) % 16 }
-    let sp = Split { cb, share: if n >= SHARED_MIN { g.share } else { 0.0 }, ticket: g.ticket, tokens: n }
+    let sp = Split { cb, share: if n >= SHARED_MIN { g.share } else { 0.0 }, ticket: g.ticket, tokens: n, desk: g.neural_desk(n) }
     g.encode_prefill(sp, n, scored)
     engine.metal.Mtl.commit(cb)
     engine.metal.Mtl.pool_pop(pool)
+    let spent: Option<u64> = .Some(0)
     if sp.share > 0.0 {
-        g.work_along(sp, n)
+        spent = g.work_along(sp, n)
         g.ticket += 8 * g.config.layers
     }
     finish(cb)?
+    if sp.desk.is_none() { return }
+    let .Some(t) = spent else {
+        // Core ML gave up: do without it, starting with this chunk.
+        g.neural = .None
+        g.read_chunk(ids, scored)?
+        return
+    }
+    if t > TOO_SLOW {
+        g.resume = std.perf.now_ns() + g.pause
+        g.pause = std.num.min(g.pause * 2, PAUSE_MAX)
+    } else { g.pause = PAUSE }
 }
 
 /// Encodes and submits one decode pass; see `encode_decode`.
@@ -426,7 +545,7 @@ pub fn Stream.new(first: u32, limit: u64, speculate: bool, exact: bool) -> Strea
 /// Passes are normally chained on the GPU: each reads the token the previous one chose, so the CPU
 /// never sits between two tokens. When `guesser`, which must have seen all the text so far, expects
 /// a clear gain, the chain is drained and one pass checks several guessed tokens.
-pub fn Engine.next(mut g: Engine, mut s: Stream, mut guesser: Guesser) -> Option<u32> needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
+pub fn Engine.next(mut g: Engine, mut s: Stream, mut guesser: Guesser) -> Option<u32> needs { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
     if s.sent == s.read && s.given == s.ready.len() {
         if s.left == 0 { return .None }
         if g.pos >= g.ctx { fail ContextFull { capacity: g.ctx } }
@@ -468,7 +587,7 @@ pub fn Engine.next(mut g: Engine, mut s: Stream, mut guesser: Guesser) -> Option
 
 /// One pass over the last token and the guesses after it; the right ones become ready. After a pass
 /// of the larger sizes that can be none, when the first score is too close to call.
-priv fn Engine.check_guesses(mut g: Engine, mut s: Stream, guesser: Guesser, wi: u64) needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault } {
+priv fn Engine.check_guesses(mut g: Engine, mut s: Stream, guesser: Guesser, wi: u64) needs { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault } {
     let width = WIDTHS[wi]
     let ids: Vec<u32> = [s.last]
     for i in 1..width { ids.push(guesser.guess(i - 1)) }
@@ -556,7 +675,7 @@ pub fn Engine.drop_kept(g: Engine, k: Kept) needs { engine.metal.Mtl } { engine.
 
 /// Runs a few tokens through the empty cache, so that the first real ones do not wait for the GPU to
 /// wake up and map the weights.
-pub fn Engine.warm_up(mut g: Engine) needs { engine.metal.Mtl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
+pub fn Engine.warm_up(mut g: Engine) needs { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.tasks.Tasks, std.Unsafe } fails { GpuFault, ContextFull } {
     let _ = g.prefill([0; 5], false)?
     let _ = g.prefill([0], false)?
     g.reset()

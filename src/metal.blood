@@ -35,6 +35,8 @@ namespace engine.metal
     pub theta: f32
     pub eps: f32
     pub heat: f32
+    pub stride: u32
+    pub span: u32
 }
 
 pub extern service Mtl {
@@ -54,6 +56,7 @@ pub extern service Mtl {
     @objc("newCommandQueue") fn new_queue(d: Obj) -> Obj
     @objc("newBufferWithLength:options:") fn new_buffer(d: Obj, len: u64, options: u64) -> Option<Obj>
     @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn wrap_buffer(d: Obj, @ptr bytes: [u8], len: u64, options: u64, free: Option<Obj>) -> Option<Obj>
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:") fn wrap_memory(d: Obj, bytes: std.ffi.MutPtr<u8>, len: u64, options: u64, free: Option<Obj>) -> Option<Obj>
     @objc("newSharedEvent") fn new_event(d: Obj) -> Obj
     @objc("contents") fn contents(b: Obj) -> std.ffi.MutPtr<u8>
     @objc("newLibraryWithSource:options:error:") fn new_library(d: Obj, src: Obj, options: Obj, @ptr mut err: [u64]) -> Option<Obj>

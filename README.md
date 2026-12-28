@@ -101,6 +101,7 @@ The model and the program go in `.local/`, so deleting that folder removes both.
 | `--no-guess` | Never guess ahead | off |
 | `--exact` | Guess ahead by 8 tokens at most, so that guessing cannot change a single bit | off |
 | `--share S` | Part of prompt work given to the CPU | 0.33 |
+| `--neural DIR` | Read prompts on the Neural Engine too, with the models in DIR; see [below](#the-neural-engine) | off |
 | `--host ADDR` | `serve`: address to listen on | 127.0.0.1 |
 | `--port N` | `serve`: port to listen on; 0 takes any free one | 8080 |
 | `--keep MB` | `serve`: memory for conversations that take turns; 0 keeps only the last one | 1024 |
@@ -215,6 +216,33 @@ prompt is limited by arithmetic. The two need different tricks:
   order as the single-token one. Longer runs go through the prompt kernels, which round differently: a token from them
   only counts if its score is clearly ahead of the second best, and closer calls are decided one token at a time.
 
+### The Neural Engine
+
+An experiment, off by default. The Neural Engine can take most of the feed-forward part of every layer while the GPU
+and the CPU do the rest, which makes reading prompts of 160 tokens and more faster:
+
+```sh
+uv run --with coremltools python bench/neural.py      # once, makes the models
+.local/engine chat --neural .local/models/qwen3-1.7b-4bit/neural
+```
+
+| Prompt | Without | With | |
+|---:|---:|---:|---:|
+| 192 tokens | 786 | 972 | 1.2x |
+| 512 tokens | 573 | 1318 | 2.3x |
+| 2048 tokens | 596 | 993 | 1.7x |
+
+These are tokens per second in single comparisons while other programs used the GPU. On a quiet Mac the engine reads 512
+tokens at about 1,100 without it, so expect less there: about 1.2 to 1.5 times.
+
+- **It costs space.** The models take 1.6 GB in 16-bit floats, on disk and in memory, and the system keeps a compiled
+  copy of the same size. Compiling takes about 20 seconds the first time. Core ML runs the 4-bit weights on the CPU.
+- **It is not always fast.** At times something else on the Mac slows the Neural Engine down to a third. The engine
+  notices, goes on without it and tries again later, so that costs one slow piece of a prompt now and then.
+- **It is about as exact.** The mean KL divergence from 32-bit scores is 4.1e-5 over 24 prompts, against 3.4e-5 without
+  it, with the same best token every time.
+- **Writing is not faster.** That is limited by memory, which all three processors share.
+
 <details>
 <summary><b>Where to find what</b></summary>
 
@@ -229,7 +257,7 @@ prompt is limited by arithmetic. The two need different tricks:
 | [`server.blood`](src/server.blood) | The server's sockets, its line of requests and the kept cache |
 | [`api.blood`](src/api.blood), [`http.blood`](src/http.blood) | Chat completions in JSON, and HTTP |
 | [`tokenizer.blood`](src/tokenizer.blood), [`unicode.blood`](src/unicode.blood) | Tokenizer |
-| [`metal.blood`](src/metal.blood) | Metal bindings |
+| [`metal.blood`](src/metal.blood), [`coreml.blood`](src/coreml.blood) | Metal and Core ML bindings |
 | [`bench/`](bench) | Comparison with other engines, accuracy checks and the pictures above |
 
 </details>

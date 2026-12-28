@@ -21,6 +21,7 @@ const USAGE: str = """
     --no-guess     never guess tokens ahead
     --exact        guess ahead by 8 tokens at most, so that guessing cannot change a single bit
     --share S      part of prompt work given to the CPU (0.33)
+    --neural DIR   read prompts on the Neural Engine too, with the models bench/neural.py puts in DIR
     --host ADDR    with serve: the address to listen on (127.0.0.1)
     --port N       with serve: the port to listen on, 0 for any (8080)
     --keep MB      with serve: memory for conversations that take turns (1024)
@@ -42,6 +43,7 @@ priv struct Args {
     exact: bool = false
     share: Option<f64> = .None
     logits: Option<str> = .None
+    neural: Option<str> = .None
     host: str = "127.0.0.1"
     port: u16 = 8080
     /// Megabytes.
@@ -78,6 +80,7 @@ priv fn parse_args(args: [str]) -> Args fails { Usage } {
         else if name == "--max" { a.max = std.num.max(1u64, std.num.parse_u64(v) catch { _ => fail bad }) }
         else if name == "--ctx" { a.ctx = std.num.parse_u64(v) catch { _ => fail bad } }
         else if name == "--share" { a.share = .Some(std.num.parse_f64(v) catch { _ => fail bad }) }
+        else if name == "--neural" { a.neural = .Some(v.clone()) }
         else if name == "--host" { a.host = v.clone() }
         else if name == "--port" {
             let n = std.num.parse_u64(v) catch { _ => fail bad }
@@ -96,7 +99,7 @@ priv fn parse_args(args: [str]) -> Args fails { Usage } {
     a
 }
 
-pub bundle Device = { engine.metal.Mtl, Accelerate, std.Unsafe }
+pub bundle Device = { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.Unsafe }
 
 priv fn Args.apply(a: Args, mut g: Engine) fails { Usage } {
     g.heat = a.heat.to_f32()
@@ -164,6 +167,7 @@ priv fn chat(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
+    if a.neural is .Some(d) && !g.load_neural(d) { fail Usage { why: "--neural: no usable models in $d; see bench/neural.py" } }
     try { g.warm_up()? } catch {
         ContextFull { .. } => {}
         _ => ?
@@ -209,6 +213,7 @@ priv fn run_once(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sy
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
+    if a.neural is .Some(d) && !g.load_neural(d) { fail Usage { why: "--neural: no usable models in $d; see bench/neural.py" } }
     let _ = answer(mut g, mut Guesser.new(), Tokenizer.open(a.plain[1])?, a, a.plain[2], .None)?
 }
 
@@ -220,6 +225,7 @@ priv fn serve_chat(a: Args) needs { Device, std.tasks.Tasks, Sockets, std.sys.Cl
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
+    if a.neural is .Some(d) && !g.load_neural(d) { fail Usage { why: "--neural: no usable models in $d; see bench/neural.py" } }
     g.warm_up()?
     let name = std.path.file_name(dir) ?? "qwen3"
     let t = Tokenizer.open(dir)?
@@ -237,6 +243,7 @@ priv fn ids(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs 
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), a.ctx)?
     a.apply(mut g)?
+    if a.neural is .Some(d) && !g.load_neural(d) { fail Usage { why: "--neural: no usable models in $d; see bench/neural.py" } }
     let limit = std.num.parse_u64(a.plain[3])?
     let prompt: Vec<u32> = []
     for w in std.sys.Fs.read_text(a.plain[2])?.split(" ") { prompt.push(std.num.parse_u64(w.trim())?.to_u32()) }
@@ -281,6 +288,7 @@ priv fn bench(a: Args) needs { Device, std.tasks.Tasks, std.sys.Stdio, std.sys.F
     defer { let _ = (try std.ReadMap.close(move map)).ok() }
     let g = Engine.open(map.view_of(), np + nd + 16)?
     a.apply(mut g)?
+    if a.neural is .Some(d) && !g.load_neural(d) { fail Usage { why: "--neural: no usable models in $d; see bench/neural.py" } }
     let seed: u64 = 42
     let prompt: Vec<u32> = []
     for _ in 0..np {
@@ -313,7 +321,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     try {
         let a = parse_args(std.os.args())?
         let verb = if a.plain.len() > 0 { a.plain[0].clone() } else { "" }
-        provide { engine.metal.Mtl, Accelerate, std.Unsafe, std.tasks.PoolTasks } {
+        provide { engine.metal.Mtl, engine.coreml.CoreMl, Accelerate, std.Unsafe, std.tasks.PoolTasks } {
             if verb == "chat" { chat(a)? }
             else if verb == "run" { run_once(a)? }
             else if verb == "serve" { serve_chat(a)? }
