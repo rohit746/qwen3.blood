@@ -1,6 +1,8 @@
 /// `engine`: a Metal inference engine for Qwen3 models on Apple Silicon.
 Package {
     name: "engine"
+    version: "0.1.0"
+    toolchain: "0.0.25"
     entry: "engine.main"
     ffi: Ffi {
         symbols: [
